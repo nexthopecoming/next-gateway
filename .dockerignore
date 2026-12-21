@@ -1,0 +1,10 @@
+.git
+.gitignore
+bin/
+dist/
+coverage.out
+*.log
+.idea/
+.vscode/
+.DS_Store
+configs/config.local.yaml

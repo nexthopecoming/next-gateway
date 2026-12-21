@@ -1,0 +1,56 @@
+# 生产环境配置示例
+# 使用：next-gateway --config configs/config.prod.yaml
+# 密钥建议通过环境变量注入，例如 export OPENAI_API_KEY=sk-xxx，配置中写 ${OPENAI_API_KEY}
+
+app:
+  name: next-gateway
+  env: prod
+  debug: false
+
+server:
+  host: 0.0.0.0
+  port: 8080
+  read_timeout: 30s
+  read_header_timeout: 5s
+  # 保持 0，避免 SSE 流式响应被截断
+  write_timeout: 0s
+  idle_timeout: 120s
+  shutdown_timeout: 30s
+  max_header_bytes: 1048576
+  # 按实际入口网关/负载均衡地址配置
+  trusted_proxies:
+    - 10.0.0.0/8
+  cors:
+    enabled: true
+    allow_origins:
+      - https://app.example.com
+    allow_methods:
+      - GET
+      - POST
+      - OPTIONS
+    allow_headers:
+      - Authorization
+      - Content-Type
+      - X-Request-ID
+    allow_credentials: true
+    max_age: 86400
+
+log:
+  level: info
+  format: json
+  output: stdout
+  caller: true
+
+gateway:
+  default_provider: openai
+  request_timeout: 120s
+  providers:
+    - name: openai
+      type: openai
+      base_url: https://api.openai.com/v1
+      api_key: ${OPENAI_API_KEY}
+      enabled: true
+      timeout: 120s
+      models:
+        - gpt-4o
+        - gpt-4o-mini

@@ -1,0 +1,22 @@
+# 二进制与构建产物
+/bin/
+/dist/
+coverage.out
+coverage.html
+
+# 本地配置与密钥
+configs/config.local.yaml
+.env
+*.pem
+*.key
+
+# 日志与临时文件
+*.log
+tmp/
+
+# 编辑器与系统
+.idea/
+.vscode/
+.DS_Store
+
+docs/

@@ -1,0 +1,15 @@
+# 本地或兼容供应商示例。上游地址应包含 API 前缀，例如 http://localhost:9000/v1。
+server:
+  host: 127.0.0.1
+gateway:
+  api_keys: ["${GATEWAY_API_KEY}"]
+  max_concurrent: 128
+  max_body_bytes: 1048576
+  request_timeout: 120s
+  providers:
+    - name: primary
+      type: openai
+      enabled: true
+      base_url: "${UPSTREAM_BASE_URL}"
+      api_key: "${UPSTREAM_API_KEY}"
+      models: ["demo-model"]

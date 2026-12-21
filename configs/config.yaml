@@ -1,0 +1,79 @@
+# Next Gateway 基础配置
+# 配置优先级：命令行参数 > 环境变量 > 配置文件 > 代码默认值
+# 支持 ${ENV_VAR} 占位符，启动时会用环境变量替换。
+
+app:
+  # 应用名，用于日志与标识
+  name: next-gateway
+  # 运行环境：dev | staging | prod
+  env: dev
+  # 调试模式：开启后使用 gin debug 模式，并在启动时打印路由表
+  debug: false
+
+server:
+  host: 0.0.0.0
+  port: 8080
+
+  # 读取整个请求（含 body）的超时时间
+  read_timeout: 30s
+  # 读取请求头的超时时间，防御慢速 header 攻击
+  read_header_timeout: 10s
+  # 写响应超时，0 表示不限制。SSE 流式转发场景必须保持 0，否则长连接会被截断
+  write_timeout: 0s
+  # keep-alive 空闲超时
+  idle_timeout: 120s
+  # 优雅退出最长等待时间，超时后强制关闭
+  shutdown_timeout: 15s
+  # 请求头最大字节数（1MB）
+  max_header_bytes: 1048576
+  # 可信代理，用于正确解析 X-Forwarded-For；为空表示不信任任何代理头
+  trusted_proxies:
+    - 127.0.0.1
+    - ::1
+
+  cors:
+    enabled: false
+    allow_origins:
+      - "*"
+    allow_methods:
+      - GET
+      - POST
+      - PUT
+      - PATCH
+      - DELETE
+      - OPTIONS
+    allow_headers:
+      - "*"
+    expose_headers: []
+    allow_credentials: false
+    max_age: 86400
+
+log:
+  # debug | info | warn | error
+  level: info
+  # json | console
+  format: json
+  # stdout | stderr | 文件路径
+  output: stdout
+  # 是否记录调用位置
+  caller: true
+
+gateway:
+  # 默认 provider 名称，未按模型命中时使用
+  default_provider: ""
+  # 转发到上游 provider 的整体超时时间
+  request_timeout: 120s
+
+  # 上游 provider 配置示例，后续 provider 实现会读取该列表：
+  # providers:
+  #   - name: openai
+  #     type: openai
+  #     base_url: https://api.openai.com/v1
+  #     api_key: ${OPENAI_API_KEY}
+  #     enabled: true
+  #     timeout: 120s
+  #     models:
+  #       - gpt-4o
+  #       - gpt-4o-mini
+  #     headers:
+  #       X-Custom-Header: value
