@@ -42,14 +42,21 @@ func setup(t *testing.T, handler http.HandlerFunc, change func(*config.Config)) 
 			timeout = cfg.Gateway.RequestTimeout
 		}
 		targets = append(targets, proxy.Target{ID: p.Name, BaseURL: p.BaseURL, APIKey: p.APIKey, Timeout: timeout, Headers: p.Headers})
-		endpoints = append(endpoints, scheduler.Endpoint{ID: p.Name, Models: p.Models})
+		endpoints = append(endpoints, scheduler.Endpoint{ID: p.Name, Models: p.Models, MaxConcurrent: p.MaxConcurrent})
 	}
 	forwarder, err := proxy.New(targets)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(forwarder.CloseIdleConnections)
-	g, err := gateway.New(gateway.Options{APIKeys: cfg.Gateway.APIKeys, MaxConcurrent: cfg.Gateway.MaxConcurrent, MaxBodyBytes: cfg.Gateway.MaxBodyBytes}, scheduler.NewRoundRobin(endpoints, cfg.Gateway.DefaultProvider), forwarder)
+	var selector gateway.Selector
+	switch cfg.Gateway.Scheduler {
+	case config.SchedulerP2C:
+		selector = scheduler.NewP2C(endpoints, cfg.Gateway.DefaultProvider)
+	default:
+		selector = scheduler.NewRoundRobin(endpoints, cfg.Gateway.DefaultProvider)
+	}
+	g, err := gateway.New(gateway.Options{APIKeys: cfg.Gateway.APIKeys, MaxConcurrent: cfg.Gateway.MaxConcurrent, MaxBodyBytes: cfg.Gateway.MaxBodyBytes}, selector, forwarder)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -188,4 +195,77 @@ func TestMultipleEndpointsAndDefault(t *testing.T) {
 			t.Fatalf("got %d %q want %q", w.Code, w.Body.String(), tt.want)
 		}
 	}
+}
+
+func TestP2CEndpointFullReturns503AndRecovers(t *testing.T) {
+	ended := make(chan struct{})
+
+	r := setup(t, func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+
+		if !strings.Contains(string(body), `"stream":true`) {
+			_, _ = io.WriteString(w, "ok")
+			return
+		}
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: first\n\n")
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+		close(ended)
+	}, func(c *config.Config) {
+		// 空 1：全局并发设大（如 10），策略切到 P2C，单实例 MaxConcurrent 设为 1
+		c.Gateway.MaxConcurrent = 10
+		c.Gateway.Scheduler = "p2c"
+		c.Gateway.Providers[0].MaxConcurrent = 1
+	})
+
+	downstream := httptest.NewServer(r)
+	defer downstream.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, downstream.URL+"/v1/chat/completions", strings.NewReader(`{"model":"test-model","stream":true}`))
+	req.Header.Set("Authorization", "Bearer client-secret")
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+
+	line, err := bufio.NewReader(res.Body).ReadString('\n')
+	if err != nil || line != "data: first\n" {
+		t.Fatalf("first event not flushed: %q %v", line, err)
+	}
+
+	// Step 2：此时单实例满载（1/1），但全局还有 9 个空槽 → 发第 2 条请求必须返回 503
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, request(`{"model":"test-model"}`, "client-secret"))
+	if w.Code != 503 || w.Header().Get("Retry-After") != "1" {
+		t.Fatalf("expected 503 when endpoint full, got %d %s", w.Code, w.Body.String())
+	}
+
+	// Step 3：取消第 1 条 SSE，等待上游观察到取消
+	cancel() // 调用 cancel()
+	select {
+	case <-ended:
+	case <-time.After(time.Second):
+		t.Fatal("upstream did not observe cancellation")
+	}
+
+	// Step 4：等待网关 defer lease.Release() 完成后，第 3 条请求恢复 200
+	deadline := time.Now().Add(time.Second)
+	for {
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, request(`{"model":"test-model"}`, "client-secret"))
+		if w.Code == 200 && w.Body.String() == "ok" {
+			break
+		}
+		if w.Code != http.StatusServiceUnavailable || time.Now().After(deadline) {
+			t.Fatalf("expected recovery to 200, got %d %s", w.Code, w.Body.String())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
 }

@@ -19,6 +19,11 @@ const (
 	EnvProd    = "prod"
 )
 
+const (
+	SchedulerRoundRobin = "round_robin"
+	SchedulerP2C        = "p2c"
+)
+
 // Config 是网关的完整配置，mapstructure tag 与 yaml 键一一对应。
 type Config struct {
 	App     App     `mapstructure:"app"`
@@ -93,18 +98,21 @@ type Gateway struct {
 	RequestTimeout time.Duration `mapstructure:"request_timeout"`
 	// Providers 上游 provider 列表。
 	Providers []Provider `mapstructure:"providers"`
+	// 调度策略
+	Scheduler string `mapstructure:"scheduler"`
 }
 
 // Provider 单个上游模型服务的配置。
 type Provider struct {
-	Name    string            `mapstructure:"name"`
-	Type    string            `mapstructure:"type"`
-	BaseURL string            `mapstructure:"base_url"`
-	APIKey  string            `mapstructure:"api_key"`
-	Enabled bool              `mapstructure:"enabled"`
-	Timeout time.Duration     `mapstructure:"timeout"`
-	Models  []string          `mapstructure:"models"`
-	Headers map[string]string `mapstructure:"headers"`
+	Name          string            `mapstructure:"name"`
+	Type          string            `mapstructure:"type"`
+	BaseURL       string            `mapstructure:"base_url"`
+	APIKey        string            `mapstructure:"api_key"`
+	Enabled       bool              `mapstructure:"enabled"`
+	Timeout       time.Duration     `mapstructure:"timeout"`
+	MaxConcurrent int               `mapstructure:"max_concurrent"` // 同时在途数
+	Models        []string          `mapstructure:"models"`
+	Headers       map[string]string `mapstructure:"headers"`
 }
 
 // Default 返回配置的默认值，viper 只会覆盖配置文件中显式出现的键。
@@ -145,6 +153,7 @@ func Default() *Config {
 			RequestTimeout: 120 * time.Second,
 			MaxConcurrent:  128,
 			MaxBodyBytes:   1 << 20,
+			Scheduler:      SchedulerRoundRobin,
 		},
 	}
 }
@@ -205,6 +214,13 @@ func (c *Config) Validate() error {
 	if c.Gateway.RequestTimeout <= 0 {
 		errs = append(errs, errors.New("gateway.request_timeout 必须大于 0"))
 	}
+
+	switch c.Gateway.Scheduler {
+	case SchedulerRoundRobin, SchedulerP2C:
+	default:
+		errs = append(errs, fmt.Errorf("gateway.scheduler 取值非法: %q（可选 round_robin|p2c）", c.Gateway.Scheduler))
+	}
+
 	seen := make(map[string]struct{}, len(c.Gateway.Providers))
 	enabled := make(map[string]bool, len(c.Gateway.Providers))
 	for i, p := range c.Gateway.Providers {
@@ -238,6 +254,10 @@ func (c *Config) Validate() error {
 		}
 		if p.Timeout < 0 {
 			errs = append(errs, fmt.Errorf("gateway.providers[%d].timeout 不能为负数", i))
+		}
+
+		if p.MaxConcurrent < 0 {
+			errs = append(errs, fmt.Errorf("gateway.providers[%d].max_concurrent 不能为负数", i))
 		}
 	}
 	if c.Gateway.DefaultProvider != "" {

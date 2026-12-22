@@ -14,11 +14,12 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/nexthopecoming/next-gateway/internal/errcode"
 	"github.com/nexthopecoming/next-gateway/internal/response"
+	"github.com/nexthopecoming/next-gateway/internal/scheduler"
 )
 
 // Selector is the routing dependency consumed by the HTTP gateway.
 type Selector interface {
-	Select(model string) (string, bool)
+	Select(req scheduler.SelectRequest) (scheduler.Lease, error)
 	Models() []string
 }
 
@@ -116,14 +117,27 @@ func (g *Gateway) Chat(c *gin.Context) {
 		response.Abort(c, errcode.ErrBadRequest.WithMessage("valid JSON with a non-empty model is required"))
 		return
 	}
-	id, ok := g.selector.Select(request.Model)
-	if !ok {
+
+	sessionID := strings.TrimSpace(c.GetHeader("X-Session-ID"))
+	lease, err := g.selector.Select(scheduler.SelectRequest{
+		Model:     request.Model,
+		SessionID: sessionID,
+	})
+
+	if err != nil {
+		if errors.Is(err, scheduler.ErrNoAvailableEndpoint) {
+			c.Header("Retry-After", "1")
+			response.Abort(c, errcode.ErrUnavailable.WithMessage("no available upstream endpoint"))
+			return
+		}
 		response.Abort(c, errcode.ErrNotFound.WithMessage("model is not configured"))
 		return
 	}
+	defer lease.Release()
+
 	r := c.Request.Clone(c.Request.Context())
 	r.Body = io.NopCloser(bytes.NewReader(body))
 	r.ContentLength = int64(len(body))
 	r.Header.Set("X-Request-ID", c.Writer.Header().Get("X-Request-ID"))
-	g.forwarder.Forward(c.Writer, r, id)
+	g.forwarder.Forward(c.Writer, r, lease.EndpointID)
 }

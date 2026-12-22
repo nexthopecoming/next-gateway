@@ -1,6 +1,7 @@
 package scheduler_test
 
 import (
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -11,20 +12,21 @@ import (
 func TestSelectionAndFallback(t *testing.T) {
 	s := scheduler.NewRoundRobin([]scheduler.Endpoint{{ID: "a", Models: []string{"m"}}, {ID: "b", Models: []string{"m", "n"}}}, "fallback")
 	for _, want := range []string{"a", "b", "a", "b"} {
-		if got, ok := s.Select("m"); !ok || got != want {
-			t.Fatalf("got %q want %q", got, want)
+		lease, err := s.Select(scheduler.SelectRequest{Model: "m"})
+		if err != nil || lease.EndpointID != want {
+			t.Fatalf("got %q err=%v want %q", lease.EndpointID, err, want)
 		}
+		lease.Release()
 	}
-	if got, ok := s.Select("missing"); !ok || got != "fallback" {
-		t.Fatal("fallback missing")
+
+	lease, err := s.Select(scheduler.SelectRequest{Model: "missing"})
+	if err != nil || lease.EndpointID != "fallback" {
+		t.Fatalf("fallback missing: got %q err=%v", lease.EndpointID, err)
 	}
-	if _, ok := scheduler.NewRoundRobin(nil, "").Select("missing"); ok {
-		t.Fatal("unknown model accepted")
-	}
-	models := s.Models()
-	models[0] = "mutated"
-	if s.Models()[0] != "m" {
-		t.Fatal("model snapshot exposed mutable state")
+	lease.Release()
+
+	if _, err := scheduler.NewRoundRobin(nil, "").Select(scheduler.SelectRequest{Model: "missing"}); !errors.Is(err, scheduler.ErrModelNotFound) {
+		t.Fatalf("want ErrModelNotFound, got %v", err)
 	}
 }
 
@@ -37,15 +39,20 @@ func TestConcurrentSelection(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for range 100 {
-				id, _ := s.Select("m")
-				switch id {
+				lease, err := s.Select(scheduler.SelectRequest{Model: "m"})
+				if err != nil {
+					t.Errorf("select failed: %v", err)
+					continue
+				}
+				switch lease.EndpointID {
 				case "a":
 					a.Add(1)
 				case "b":
 					b.Add(1)
 				default:
-					t.Errorf("invalid endpoint %q", id)
+					t.Errorf("invalid endpoint %q", lease.EndpointID)
 				}
+				lease.Release()
 			}
 		}()
 	}

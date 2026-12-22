@@ -114,4 +114,5 @@ var environmentKeys = []string{
 	"server.cors.expose_headers", "server.cors.allow_credentials", "server.cors.max_age",
 	"log.level", "log.format", "log.output", "log.caller",
 	"gateway.api_keys", "gateway.max_concurrent", "gateway.max_body_bytes", "gateway.default_provider", "gateway.request_timeout",
+	"gateway.scheduler",
 }

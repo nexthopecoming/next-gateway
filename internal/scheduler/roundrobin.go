@@ -6,46 +6,51 @@ import (
 	"sync/atomic"
 )
 
-// Endpoint describes membership, not transport credentials or health telemetry.
-type Endpoint struct {
-	ID     string
-	Models []string
-}
-
 type pool struct {
-	ids  []string
-	next atomic.Uint64
+	endpoints []*endpointRuntime
+	next      atomic.Uint64
 }
 
 // RoundRobin holds an immutable static routing table with one counter per model.
 // Dynamic membership will be supplied by discovery in a subsequent iteration.
 type RoundRobin struct {
 	pools    map[string]*pool
-	fallback string
+	fallback *endpointRuntime
 }
 
 func NewRoundRobin(endpoints []Endpoint, fallback string) *RoundRobin {
-	s := &RoundRobin{pools: make(map[string]*pool), fallback: fallback}
-	for _, endpoint := range endpoints {
-		for _, model := range endpoint.Models {
-			p := s.pools[model]
-			if p == nil {
-				p = &pool{}
-				s.pools[model] = p
-			}
-			p.ids = append(p.ids, endpoint.ID)
-		}
+	rawPools, fallbackRT := buildPools(endpoints, fallback)
+	pools := make(map[string]*pool, len(rawPools))
+	for model, list := range rawPools {
+		pools[model] = &pool{endpoints: list}
 	}
-	return s
+	return &RoundRobin{pools: pools, fallback: fallbackRT}
 }
 
-func (s *RoundRobin) Select(model string) (string, bool) {
-	p := s.pools[model]
-	if p == nil {
-		return s.fallback, s.fallback != ""
+func (s *RoundRobin) Select(req SelectRequest) (Lease, error) {
+	p := s.pools[req.Model]
+	if p == nil || len(p.endpoints) == 0 {
+		if s.fallback == nil {
+			return Lease{}, ErrModelNotFound
+		}
+
+		done, ok := s.fallback.TryAcquire()
+		if !ok {
+			return Lease{}, ErrNoAvailableEndpoint
+		}
+		return Lease{EndpointID: s.fallback.id, Release: done}, nil
 	}
-	index := (p.next.Add(1) - 1) % uint64(len(p.ids))
-	return p.ids[index], true
+
+	n := len(p.endpoints)
+	start := int((p.next.Add(1) - 1) % uint64(n))
+	for offset := range n {
+		rt := p.endpoints[(start+offset)%n]
+		if done, ok := rt.TryAcquire(); ok {
+			return Lease{EndpointID: rt.id, Release: done}, nil
+		}
+	}
+
+	return Lease{}, ErrNoAvailableEndpoint
 }
 
 func (s *RoundRobin) Models() []string {

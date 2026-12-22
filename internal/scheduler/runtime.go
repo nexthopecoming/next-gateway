@@ -4,6 +4,7 @@ import "sync"
 
 // endpointRuntime 记录当前网关副本对一个实例的占用。limit 创建后保持不变。
 type endpointRuntime struct {
+	id       string
 	mu       sync.Mutex
 	inflight int // 当前有多少个请求已经选中该实例、且尚未结束（包含正在流式传输的 SSE）
 	limit    int // 创建后只读（不变），<= 0 表示该实例不可接流（禁用/零配额）

@@ -45,14 +45,22 @@ func New(cfg *config.Config) (*App, error) {
 			timeout = cfg.Gateway.RequestTimeout
 		}
 		targets = append(targets, proxy.Target{ID: p.Name, BaseURL: p.BaseURL, APIKey: p.APIKey, Headers: p.Headers, Timeout: timeout})
-		endpoints = append(endpoints, scheduler.Endpoint{ID: p.Name, Models: p.Models})
+		endpoints = append(endpoints, scheduler.Endpoint{ID: p.Name, Models: p.Models, MaxConcurrent: p.MaxConcurrent})
 	}
 	forwarder, err := proxy.New(targets)
 	if err != nil {
 		return nil, errors.Join(err, closeLog())
 	}
 	cleanup := func() error { forwarder.CloseIdleConnections(); return closeLog() }
-	selector := scheduler.NewRoundRobin(endpoints, cfg.Gateway.DefaultProvider)
+
+	var selector gateway.Selector
+	switch cfg.Gateway.Scheduler {
+	case config.SchedulerP2C:
+		selector = scheduler.NewP2C(endpoints, cfg.Gateway.DefaultProvider)
+	default:
+		selector = scheduler.NewRoundRobin(endpoints, cfg.Gateway.DefaultProvider)
+	}
+
 	g, err := gateway.New(gateway.Options{APIKeys: cfg.Gateway.APIKeys, MaxConcurrent: cfg.Gateway.MaxConcurrent, MaxBodyBytes: cfg.Gateway.MaxBodyBytes}, selector, forwarder)
 	if err != nil {
 		return nil, errors.Join(err, cleanup())
