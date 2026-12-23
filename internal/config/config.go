@@ -20,8 +20,9 @@ const (
 )
 
 const (
-	SchedulerRoundRobin = "round_robin"
-	SchedulerP2C        = "p2c"
+	SchedulerRoundRobin     = "round_robin"
+	SchedulerP2C            = "p2c"
+	SchedulerConsistentHash = "consistent_hash"
 )
 
 // Config 是网关的完整配置，mapstructure tag 与 yaml 键一一对应。
@@ -216,9 +217,9 @@ func (c *Config) Validate() error {
 	}
 
 	switch c.Gateway.Scheduler {
-	case SchedulerRoundRobin, SchedulerP2C:
+	case SchedulerRoundRobin, SchedulerP2C, SchedulerConsistentHash:
 	default:
-		errs = append(errs, fmt.Errorf("gateway.scheduler 取值非法: %q（可选 round_robin|p2c）", c.Gateway.Scheduler))
+		errs = append(errs, fmt.Errorf("gateway.scheduler 取值非法: %q（可选 round_robin|p2c|consistent_hash）", c.Gateway.Scheduler))
 	}
 
 	seen := make(map[string]struct{}, len(c.Gateway.Providers))

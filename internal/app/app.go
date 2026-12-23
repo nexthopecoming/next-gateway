@@ -57,6 +57,8 @@ func New(cfg *config.Config) (*App, error) {
 	switch cfg.Gateway.Scheduler {
 	case config.SchedulerP2C:
 		selector = scheduler.NewP2C(endpoints, cfg.Gateway.DefaultProvider)
+	case config.SchedulerConsistentHash:
+		selector = scheduler.NewConsistentHash(endpoints, cfg.Gateway.DefaultProvider)
 	default:
 		selector = scheduler.NewRoundRobin(endpoints, cfg.Gateway.DefaultProvider)
 	}
