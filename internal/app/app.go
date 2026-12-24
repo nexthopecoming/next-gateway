@@ -44,7 +44,7 @@ func New(cfg *config.Config) (*App, error) {
 		if timeout == 0 {
 			timeout = cfg.Gateway.RequestTimeout
 		}
-		targets = append(targets, proxy.Target{ID: p.Name, BaseURL: p.BaseURL, APIKey: p.APIKey, Headers: p.Headers, Timeout: timeout})
+		targets = append(targets, proxy.Target{ID: p.Name, BaseURL: p.BaseURL, APIKey: p.APIKey, Headers: p.Headers, Timeout: timeout, StreamIdleTimeout: cfg.Gateway.StreamIdleTimeout, DownstreamWriteTimeout: cfg.Gateway.DownstreamWriteTimeout})
 		endpoints = append(endpoints, scheduler.Endpoint{ID: p.Name, Models: p.Models, MaxConcurrent: p.MaxConcurrent})
 	}
 	forwarder, err := proxy.New(targets)

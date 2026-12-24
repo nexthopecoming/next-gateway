@@ -41,7 +41,7 @@ func setup(t *testing.T, handler http.HandlerFunc, change func(*config.Config)) 
 		if timeout == 0 {
 			timeout = cfg.Gateway.RequestTimeout
 		}
-		targets = append(targets, proxy.Target{ID: p.Name, BaseURL: p.BaseURL, APIKey: p.APIKey, Timeout: timeout, Headers: p.Headers})
+		targets = append(targets, proxy.Target{ID: p.Name, BaseURL: p.BaseURL, APIKey: p.APIKey, Timeout: timeout, Headers: p.Headers, StreamIdleTimeout: cfg.Gateway.StreamIdleTimeout, DownstreamWriteTimeout: cfg.Gateway.DownstreamWriteTimeout})
 		endpoints = append(endpoints, scheduler.Endpoint{ID: p.Name, Models: p.Models, MaxConcurrent: p.MaxConcurrent})
 	}
 	forwarder, err := proxy.New(targets)

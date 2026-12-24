@@ -100,7 +100,9 @@ type Gateway struct {
 	// Providers 上游 provider 列表。
 	Providers []Provider `mapstructure:"providers"`
 	// 调度策略
-	Scheduler string `mapstructure:"scheduler"`
+	Scheduler              string        `mapstructure:"scheduler"`
+	StreamIdleTimeout      time.Duration `mapstructure:"stream_idle_timeout"`
+	DownstreamWriteTimeout time.Duration `mapstructure:"downstream_write_timeout"`
 }
 
 // Provider 单个上游模型服务的配置。
@@ -151,10 +153,12 @@ func Default() *Config {
 			Caller: true,
 		},
 		Gateway: Gateway{
-			RequestTimeout: 120 * time.Second,
-			MaxConcurrent:  128,
-			MaxBodyBytes:   1 << 20,
-			Scheduler:      SchedulerRoundRobin,
+			RequestTimeout:         120 * time.Second,
+			MaxConcurrent:          128,
+			MaxBodyBytes:           1 << 20,
+			Scheduler:              SchedulerRoundRobin,
+			StreamIdleTimeout:      30 * time.Second,
+			DownstreamWriteTimeout: 10 * time.Second,
 		},
 	}
 }
@@ -214,6 +218,14 @@ func (c *Config) Validate() error {
 	}
 	if c.Gateway.RequestTimeout <= 0 {
 		errs = append(errs, errors.New("gateway.request_timeout 必须大于 0"))
+	}
+
+	if c.Gateway.StreamIdleTimeout < 0 {
+		errs = append(errs, errors.New("gateway.stream_idle_timeout 必须大于等于 0"))
+	}
+
+	if c.Gateway.DownstreamWriteTimeout < 0 {
+		errs = append(errs, errors.New("gateway.downstream_write_timeout 必须大于等于 0"))
 	}
 
 	switch c.Gateway.Scheduler {
