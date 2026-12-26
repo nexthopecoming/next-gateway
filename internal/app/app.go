@@ -19,10 +19,10 @@ import (
 
 // App 持有全局依赖，是进程内唯一运行的应用实例。
 type App struct {
-	cfg     *config.Config
-	log     *zap.Logger
-	srv     *server.Server
-	cleanup func() error
+	cfg     *config.Config // 启动加载并校验通过的完整配置
+	log     *zap.Logger    // 全局结构化日志实例
+	srv     *server.Server // HTTP 服务实例，管理监听与优雅关闭
+	cleanup func() error   // 退出时统一执行的资源清理函数（关闭空闲连接与日志句柄）
 }
 
 // New 初始化日志与 HTTP 服务；后续 provider、缓存、限流器等依赖也在此装配。
@@ -30,10 +30,13 @@ func New(cfg *config.Config) (*App, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
+
 	log, closeLog, err := logger.New(cfg.Log)
 	if err != nil {
 		return nil, fmt.Errorf("初始化日志失败: %w", err)
 	}
+
+	// 将已启用的 provider 配置拆分为转发目标与调度实例清单。
 	var targets []proxy.Target
 	var endpoints []scheduler.Endpoint
 	for _, p := range cfg.Gateway.Providers {
@@ -44,14 +47,31 @@ func New(cfg *config.Config) (*App, error) {
 		if timeout == 0 {
 			timeout = cfg.Gateway.RequestTimeout
 		}
-		targets = append(targets, proxy.Target{ID: p.Name, BaseURL: p.BaseURL, APIKey: p.APIKey, Headers: p.Headers, Timeout: timeout, StreamIdleTimeout: cfg.Gateway.StreamIdleTimeout, DownstreamWriteTimeout: cfg.Gateway.DownstreamWriteTimeout})
-		endpoints = append(endpoints, scheduler.Endpoint{ID: p.Name, Models: p.Models, MaxConcurrent: p.MaxConcurrent})
+
+		targets = append(targets, proxy.Target{
+			ID:                     p.Name,
+			BaseURL:                p.BaseURL,
+			APIKey:                 p.APIKey,
+			Headers:                p.Headers,
+			Timeout:                timeout,
+			StreamIdleTimeout:      cfg.Gateway.StreamIdleTimeout,
+			DownstreamWriteTimeout: cfg.Gateway.DownstreamWriteTimeout,
+		})
+		endpoints = append(endpoints, scheduler.Endpoint{
+			ID:            p.Name,
+			Models:        p.Models,
+			MaxConcurrent: p.MaxConcurrent,
+		})
 	}
+
 	forwarder, err := proxy.New(targets)
 	if err != nil {
 		return nil, errors.Join(err, closeLog())
 	}
-	cleanup := func() error { forwarder.CloseIdleConnections(); return closeLog() }
+	cleanup := func() error {
+		forwarder.CloseIdleConnections()
+		return closeLog()
+	}
 
 	var selector gateway.Selector
 	switch cfg.Gateway.Scheduler {
@@ -63,14 +83,23 @@ func New(cfg *config.Config) (*App, error) {
 		selector = scheduler.NewRoundRobin(endpoints, cfg.Gateway.DefaultProvider)
 	}
 
-	g, err := gateway.New(gateway.Options{APIKeys: cfg.Gateway.APIKeys, MaxConcurrent: cfg.Gateway.MaxConcurrent, MaxBodyBytes: cfg.Gateway.MaxBodyBytes, Logger: log}, selector, forwarder)
+	g, err := gateway.New(
+		selector,
+		forwarder,
+		gateway.WithAPIKeys(cfg.Gateway.APIKeys),
+		gateway.WithMaxConcurrent(cfg.Gateway.MaxConcurrent),
+		gateway.WithMaxBodyBytes(cfg.Gateway.MaxBodyBytes),
+		gateway.WithLogger(log),
+	)
 	if err != nil {
 		return nil, errors.Join(err, cleanup())
 	}
+
 	a := &App{cfg: cfg, log: log, cleanup: cleanup}
-	// The readiness closure is first invoked after construction, when srv is assigned.
+	// 就绪探针闭包在构造完成且 a.srv 赋值之后才会被首次调用。
 	router := server.NewRouter(cfg, log, func() bool { return a.srv.Ready() }, g)
 	a.srv = server.New(cfg.Server, log, router)
+
 	return a, nil
 }
 

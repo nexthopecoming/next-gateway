@@ -1,4 +1,4 @@
-// Package scheduler selects an inference endpoint without depending on HTTP frameworks.
+// Package scheduler 提供不依赖 HTTP 框架的上游实例调度与单实例并发租约管理。
 package scheduler
 
 import (
@@ -7,26 +7,30 @@ import (
 )
 
 type pool struct {
-	endpoints []*endpointRuntime
-	next      atomic.Uint64
+	endpoints []*endpointRuntime // 该模型下所有候选实例的运行态列表
+	next      atomic.Uint64      // 每个模型独立的原子轮询计数器
 }
 
-// RoundRobin holds an immutable static routing table with one counter per model.
-// Dynamic membership will be supplied by discovery in a subsequent iteration.
+// RoundRobin 持有按模型分组的静态路由表，每个模型独立原子计数轮询，作为负载调度对照基线。
+// 单实例满载时会按环顺序尝试池内下一实例，避免盲目穿透单机上限。
 type RoundRobin struct {
-	pools    map[string]*pool
-	fallback *endpointRuntime
+	pools    map[string]*pool // 按模型名索引的轮询池集合
+	fallback *endpointRuntime // 未命中模型时的可选兜底实例运行态（未配置为 nil）
 }
 
+// NewRoundRobin 构建轮询调度器；同一物理实例跨模型共享同一个 *endpointRuntime。
 func NewRoundRobin(endpoints []Endpoint, fallback string) *RoundRobin {
 	rawPools, fallbackRT := buildPools(endpoints, fallback)
+
 	pools := make(map[string]*pool, len(rawPools))
 	for model, list := range rawPools {
 		pools[model] = &pool{endpoints: list}
 	}
+
 	return &RoundRobin{pools: pools, fallback: fallbackRT}
 }
 
+// Select 按原子递增序号选定起点，并在单实例满载时在池内有界顺延最多一圈。
 func (s *RoundRobin) Select(req SelectRequest) (Lease, error) {
 	p := s.pools[req.Model]
 	if p == nil || len(p.endpoints) == 0 {
@@ -42,7 +46,9 @@ func (s *RoundRobin) Select(req SelectRequest) (Lease, error) {
 	}
 
 	n := len(p.endpoints)
+	// Add(1)-1 让首个请求从下标 0 开始，随后在池内最多尝试一圈
 	start := int((p.next.Add(1) - 1) % uint64(n))
+
 	for offset := range n {
 		rt := p.endpoints[(start+offset)%n]
 		if done, ok := rt.TryAcquire(); ok {
@@ -53,6 +59,7 @@ func (s *RoundRobin) Select(req SelectRequest) (Lease, error) {
 	return Lease{}, ErrNoAvailableEndpoint
 }
 
+// Models 返回排序后的模型列表新切片（防止调用方修改内部状态）。
 func (s *RoundRobin) Models() []string {
 	names := make([]string, 0, len(s.pools))
 	for name := range s.pools {

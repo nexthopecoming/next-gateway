@@ -130,7 +130,6 @@ func BenchmarkCopyBody(b *testing.B) {
 		b.ResetTimer()
 		for range b.N {
 			reader.Reset(payload)
-			// 空 6a：调用 copyBody（flushEachChunk=false, idleTimeout=0, writeTimeout=0）
 			stats := copyBody(dst, &reader, false, time.Now(), 0, 0, noopCancel)
 			if stats.readErr != nil || stats.writeErr != nil {
 				b.Fatal(stats.readErr, stats.writeErr)
@@ -144,11 +143,33 @@ func BenchmarkCopyBody(b *testing.B) {
 		b.ResetTimer()
 		for range b.N {
 			reader.Reset(payload)
-			// 空 6b：调用 copyBody（flushEachChunk=true, idleTimeout=0, writeTimeout=0），并断言 stats.seenDone 为 true
 			stats := copyBody(dst, &reader, true, time.Now(), 0, 0, noopCancel)
 			if stats.readErr != nil || stats.writeErr != nil || !stats.seenDone {
 				b.Fatalf("unexpected stats: %+v", stats)
 			}
 		}
 	})
+}
+
+// 3. 验证 Proxy 函数选项：默认值、显式零值覆盖、自定义连接池参数与非法负数拦截
+func TestNewWithOptions(t *testing.T) {
+	p, err := New(nil,
+		WithMaxIdleConns(128),
+		WithMaxIdleConnsPerHost(32),
+		WithResponseHeaderTimeout(0), // 显式传 0 覆盖默认 30s，表示不限制响应头超时
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	defer p.CloseIdleConnections()
+
+	if p.transport.MaxIdleConns != 128 || p.transport.MaxIdleConnsPerHost != 32 || p.transport.ResponseHeaderTimeout != 0 {
+		t.Fatalf("options not applied: maxIdle=%d perHost=%d headerTimeout=%v",
+			p.transport.MaxIdleConns, p.transport.MaxIdleConnsPerHost, p.transport.ResponseHeaderTimeout)
+	}
+
+	if _, err := New(nil, WithResponseHeaderTimeout(-time.Second)); err == nil {
+		t.Fatal("expected negative response header timeout to fail")
+	}
 }

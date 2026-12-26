@@ -22,6 +22,7 @@ func Execute() error {
 	return newRootCmd().Execute()
 }
 
+// newRootCmd 返回cobra可执行命令
 func newRootCmd() *cobra.Command {
 	root := &cobra.Command{
 		Use:           "next-gateway",
@@ -50,22 +51,26 @@ func newRootCmd() *cobra.Command {
 
 // runServer 加载配置、装配应用并进入阻塞运行，收到 SIGINT/SIGTERM 后优雅退出。
 func runServer(cmd *cobra.Command, _ []string) error {
+	// 1. 按「命令行参数 > 环境变量 > YAML > 默认值」加载并校验配置。
 	cfg, err := config.Load(configFile, cmd.Flags())
 	if err != nil {
 		return err
 	}
 
+	// 2. 显式装配日志、连接池、调度器、网关与 HTTP 服务。
 	a, err := app.New(cfg)
 	if err != nil {
 		return err
 	}
 
+	// 3. 监听系统中断与终止信号，触发 ctx 取消以启动优雅停机流程。
 	ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	return a.Run(ctx)
 }
 
+// newVersionCmd 构建 `next-gateway version` 子命令，打印构建期注入的详细版本信息。
 func newVersionCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "version",

@@ -19,12 +19,14 @@ func CORS(cfg config.CORS) gin.HandlerFunc {
 	allowAll := contains(cfg.AllowOrigins, "*")
 
 	return func(c *gin.Context) {
+		// 1. 解析 Origin 请求头，非跨域请求直接放行。
 		origin := c.GetHeader("Origin")
 		if origin == "" {
 			c.Next()
 			return
 		}
 
+		// 2. 校验来源是否命中白名单（通配符与凭据模式不可同时输出 "*"）。
 		allowOrigin := ""
 		switch {
 		case allowAll && !cfg.AllowCredentials:
@@ -45,6 +47,7 @@ func CORS(cfg config.CORS) gin.HandlerFunc {
 			return
 		}
 
+		// 3. 写入基础跨域响应头；附带 Vary: Origin 避免 CDN/代理缓存串源。
 		h := c.Writer.Header()
 		h.Set("Access-Control-Allow-Origin", allowOrigin)
 		h.Add("Vary", "Origin")
@@ -55,6 +58,7 @@ func CORS(cfg config.CORS) gin.HandlerFunc {
 			h.Set("Access-Control-Expose-Headers", strings.Join(cfg.ExposeHeaders, ", "))
 		}
 
+		// 4. 处理浏览器 OPTIONS 预检请求，直接返回 204 No Content 终止后续链条。
 		if c.Request.Method == http.MethodOptions {
 			if len(cfg.AllowMethods) > 0 {
 				h.Set("Access-Control-Allow-Methods", strings.Join(cfg.AllowMethods, ", "))
@@ -78,6 +82,7 @@ func CORS(cfg config.CORS) gin.HandlerFunc {
 	}
 }
 
+// contains 判断目标字符串是否在白名单切片中。
 func contains(list []string, target string) bool {
 	for _, v := range list {
 		if v == target {

@@ -58,7 +58,13 @@ func setup(t *testing.T, handler http.HandlerFunc, change func(*config.Config)) 
 	default:
 		selector = scheduler.NewRoundRobin(endpoints, cfg.Gateway.DefaultProvider)
 	}
-	g, err := gateway.New(gateway.Options{APIKeys: cfg.Gateway.APIKeys, MaxConcurrent: cfg.Gateway.MaxConcurrent, MaxBodyBytes: cfg.Gateway.MaxBodyBytes}, selector, forwarder)
+	g, err := gateway.New(
+		selector,
+		forwarder,
+		gateway.WithAPIKeys(cfg.Gateway.APIKeys),
+		gateway.WithMaxConcurrent(cfg.Gateway.MaxConcurrent),
+		gateway.WithMaxBodyBytes(cfg.Gateway.MaxBodyBytes),
+	)
 	if err != nil {
 		t.Fatal(err)
 	}

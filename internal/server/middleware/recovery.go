@@ -11,7 +11,7 @@ import (
 	"github.com/nexthopecoming/next-gateway/internal/response"
 )
 
-// Recovery 捕获 panic，记录堆栈并返回 OpenAI 风格错误响应。
+// Recovery 捕获业务处理器中的 panic，记录完整堆栈并返回 OpenAI 风格 500 错误，避免单个请求击垮整个进程。
 func Recovery(log *zap.Logger) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		defer func() {
@@ -19,7 +19,9 @@ func Recovery(log *zap.Logger) gin.HandlerFunc {
 			if r == nil {
 				return
 			}
-			// 让 net/http 自行处理连接中断。
+
+			// http.ErrAbortHandler 是 net/http 用来静默中止流式响应连接的特殊哨兵值，
+			// 必须重新 panic 交还给 http.Server 自行断开连接，不能当成业务 500 吞掉。
 			if r == http.ErrAbortHandler {
 				panic(r)
 			}
@@ -32,12 +34,14 @@ func Recovery(log *zap.Logger) gin.HandlerFunc {
 				zap.ByteString("stack", debug.Stack()),
 			)
 
+			// 若响应头已经提交（例如 SSE 写到一半发生 panic），不能再覆盖写 500 JSON，直接中止即可。
 			if c.Writer.Written() {
 				c.Abort()
 				return
 			}
 			response.Abort(c, errcode.ErrInternal)
 		}()
+
 		c.Next()
 	}
 }
