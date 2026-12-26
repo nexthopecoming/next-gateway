@@ -16,6 +16,15 @@ var (
 	ErrNoAvailableEndpoint = errors.New("no available endpoint")
 )
 
+// EndpointStatus 描述实例在服务发现中的声明状态；零值 "" 视为 ready，兼容静态配置。
+type EndpointStatus string
+
+const (
+	StatusReady    EndpointStatus = "ready"     // 正常接流
+	StatusNotReady EndpointStatus = "not_ready" // 暂时摘流（可恢复）
+	StatusDraining EndpointStatus = "draining"  // 排空下线（不可逆）
+)
+
 // TargetSpec 描述单次转发所需的上游地址与超时参数（纯数据、只读，不依赖 net/http）
 type TargetSpec struct {
 	BaseURL                string            // 上游基础地址（含 API 前缀）
@@ -28,11 +37,12 @@ type TargetSpec struct {
 
 // Endpoint 描述一个静态上游实例的成员信息与单实例并发上限。
 type Endpoint struct {
-	ID            string     // 上游实例唯一标识
-	Generation    uint64     // 实例代数（动态换代时递增）
-	Models        []string   // 该实例声明支持的模型名列表
-	MaxConcurrent int        // 单实例最大在途并发数（<= 0 时使用 defaultEndpointLimit）
-	Target        TargetSpec // 该实例对应的转发目标配置
+	ID            string         // 上游实例唯一标识
+	Generation    uint64         // 实例代数（动态换代时递增）
+	Models        []string       // 该实例声明支持的模型名列表
+	MaxConcurrent int            // 单实例最大在途并发数（<= 0 时使用 defaultEndpointLimit）
+	Target        TargetSpec     // 该实例对应的转发目标配置
+	Status        EndpointStatus // 实例状态
 }
 
 // SelectRequest 是调度器的输入参数，后续一致性哈希会用到 SessionID。

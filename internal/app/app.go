@@ -70,18 +70,38 @@ func New(cfg *config.Config) (*App, error) {
 		return closeLog()
 	}
 
-	var selector gateway.Selector
+	var strategy scheduler.Strategy
 	switch cfg.Gateway.Scheduler {
 	case config.SchedulerP2C:
-		selector = scheduler.NewP2C(endpoints, cfg.Gateway.DefaultProvider)
+		strategy = scheduler.StrategyP2C
 	case config.SchedulerConsistentHash:
-		selector = scheduler.NewConsistentHash(endpoints, cfg.Gateway.DefaultProvider)
+		strategy = scheduler.StrategyConsistentHash
 	default:
-		selector = scheduler.NewRoundRobin(endpoints, cfg.Gateway.DefaultProvider)
+		strategy = scheduler.StrategyRoundRobin
+	}
+
+	registry, err := scheduler.NewRegistry(
+		strategy,
+		endpoints,
+		scheduler.WithFallback(cfg.Gateway.DefaultProvider),
+		scheduler.WithValidator(func(ep scheduler.Endpoint) error {
+			return proxy.ValidateTarget(proxy.Target{
+				ID:                     ep.ID,
+				BaseURL:                ep.Target.BaseURL,
+				APIKey:                 ep.Target.APIKey,
+				Headers:                ep.Target.Headers,
+				Timeout:                ep.Target.Timeout,
+				StreamIdleTimeout:      ep.Target.StreamIdleTimeout,
+				DownstreamWriteTimeout: ep.Target.DownstreamWriteTimeout,
+			})
+		}),
+	)
+	if err != nil {
+		return nil, errors.Join(err, cleanup())
 	}
 
 	g, err := gateway.New(
-		selector,
+		registry,
 		forwarder,
 		gateway.WithAPIKeys(cfg.Gateway.APIKeys),
 		gateway.WithMaxConcurrent(cfg.Gateway.MaxConcurrent),

@@ -98,28 +98,9 @@ func buildRing(endpoints []member, vnodes int, hashFn func(string) uint64) *hash
 
 // NewConsistentHash 构建一致性哈希调度器；可通过 ConsistentHashOption 覆盖默认虚拟节点数与哈希函数。
 func NewConsistentHash(endpoints []Endpoint, fallback string, opts ...ConsistentHashOption) *ConsistentHash {
-	o := consistentHashOptions{
-		vnodes: defaultVNodes,
-		hashFn: hash64,
-	}
-	for _, opt := range opts {
-		if opt != nil {
-			opt(&o)
-		}
-	}
-
 	rawPools, fallbackRT := buildPools(endpoints, fallback)
-	pools := make(map[string]*hashRing, len(rawPools))
-	for model, list := range rawPools {
-		pools[model] = buildRing(list, o.vnodes, o.hashFn)
-	}
+	return newConsistentHashFromPools(rawPools, fallbackRT, opts...)
 
-	return &ConsistentHash{
-		pools:    pools,
-		fallback: fallbackRT,
-		vnodes:   o.vnodes,
-		hashFn:   o.hashFn,
-	}
 }
 
 // Select 根据 SessionID 在哈希环上二分选址并预占并发槽；无 SessionID 时自动回退 P2C。
@@ -199,4 +180,28 @@ func (s *ConsistentHash) Models() []string {
 	}
 	sort.Strings(names)
 	return names
+}
+
+func newConsistentHashFromPools(rawPools map[string][]member, fallback *member, opts ...ConsistentHashOption) *ConsistentHash {
+	o := consistentHashOptions{
+		vnodes: defaultVNodes,
+		hashFn: hash64,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&o)
+		}
+	}
+
+	pools := make(map[string]*hashRing, len(rawPools))
+	for model, list := range rawPools {
+		pools[model] = buildRing(list, o.vnodes, o.hashFn)
+	}
+
+	return &ConsistentHash{
+		pools:    pools,
+		fallback: fallback,
+		vnodes:   o.vnodes,
+		hashFn:   o.hashFn,
+	}
 }

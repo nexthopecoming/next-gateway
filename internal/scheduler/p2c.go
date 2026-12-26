@@ -95,3 +95,7 @@ func selectP2C(candidates []member) (Lease, error) {
 
 	return Lease{}, ErrNoAvailableEndpoint
 }
+
+func newP2CFromPools(pools map[string][]member, fallback *member) *P2C {
+	return &P2C{pools: pools, fallback: fallback}
+}

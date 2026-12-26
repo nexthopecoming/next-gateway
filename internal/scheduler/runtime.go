@@ -75,3 +75,9 @@ func (r *endpointRuntime) SetReady(ready bool) {
 	r.ready = ready
 	r.mu.Unlock()
 }
+
+func (r *endpointRuntime) SetLimit(limit int) {
+	r.mu.Lock()
+	r.limit = limit
+	r.mu.Unlock()
+}

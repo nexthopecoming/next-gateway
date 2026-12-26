@@ -21,13 +21,7 @@ type RoundRobin struct {
 // NewRoundRobin 构建轮询调度器；同一物理实例跨模型共享同一个 *endpointRuntime。
 func NewRoundRobin(endpoints []Endpoint, fallback string) *RoundRobin {
 	rawPools, fallbackMember := buildPools(endpoints, fallback)
-
-	pools := make(map[string]*pool, len(rawPools))
-	for model, list := range rawPools {
-		pools[model] = &pool{endpoints: list}
-	}
-
-	return &RoundRobin{pools: pools, fallback: fallbackMember}
+	return newRoundRobinFromPools(rawPools, fallbackMember)
 }
 
 // Select 按原子递增序号选定起点，并在单实例满载时在池内有界顺延最多一圈。
@@ -67,4 +61,13 @@ func (s *RoundRobin) Models() []string {
 	}
 	sort.Strings(names)
 	return names
+}
+
+func newRoundRobinFromPools(rawPools map[string][]member, fallback *member) *RoundRobin {
+	pools := make(map[string]*pool, len(rawPools))
+	for model, list := range rawPools {
+		pools[model] = &pool{endpoints: list}
+	}
+
+	return &RoundRobin{pools: pools, fallback: fallback}
 }
