@@ -9,7 +9,7 @@ import (
 
 // Health 提供存活与就绪探针。
 type Health struct {
-	ready func() bool
+	ready func() bool // 实时查询服务是否处于就绪接流状态的回调函数
 }
 
 // NewHealth 创建健康检查处理器，ready 为空时视为始终就绪。

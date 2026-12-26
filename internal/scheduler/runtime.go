@@ -2,15 +2,18 @@ package scheduler
 
 import "sync"
 
-// endpointRuntime 记录当前网关副本对一个实例的占用。limit 创建后保持不变。
+// endpointRuntime 记录当前网关副本对单个上游实例的实时并发占用。
+// 采用实例级短锁（而非单原子 CAS），是为了后续在同一临界区内联合原子校验 draining/healthy/熔断探测名额；
+// 锁内只做纳秒级内存判断，绝不执行网络 I/O。
 type endpointRuntime struct {
-	id       string
-	mu       sync.Mutex
-	inflight int // 当前有多少个请求已经选中该实例、且尚未结束（包含正在流式传输的 SSE）
-	limit    int // 创建后只读（不变），<= 0 表示该实例不可接流（禁用/零配额）
+	id       string     // 实例唯一标识，创建后只读
+	mu       sync.Mutex // 保护 inflight 及后续排空/健康状态
+	inflight int        // 当前已选中该实例且尚未结束的请求数（包含进行中的 SSE 长流）
+	limit    int        // 单实例并发上限，创建后只读；<= 0 表示不可接流（禁用/零配额）
 }
 
-// utilization 用于候选排序。真正派发前仍需重新检查容量。
+// utilization 返回归一化负载占比（inflight / limit），供 P2C 在异构容量机器间公平排序。
+// 注意：该函数返回后即释放锁，仅作启发式排序；真正派发前必须通过 TryAcquire 在锁内复核上限（防 TOCTOU）。
 func (r *endpointRuntime) utilization() float64 {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -20,11 +23,16 @@ func (r *endpointRuntime) utilization() float64 {
 	return float64(r.inflight) / float64(r.limit)
 }
 
+// TryAcquire 在同一把实例短锁内复核容量并预占 1 个在途名额，满载或禁用时返回 (nil, false)。
+// 成功时返回经 sync.OnceFunc 包装的幂等释放函数 done：
+// 1. 仅在此处定义闭包而不执行，TryAcquire 返回即解锁，转发期间全程不持锁（不会死锁）；
+// 2. 即使上层重复调用 done() 也只会扣减一次 inflight，防止计数变负或悄悄放大并发上限；
+// 3. 闭包捕获原代 *endpointRuntime 指针，后续支持同 ID 换代时旧请求释放不会扣错新代计数。
 func (r *endpointRuntime) TryAcquire() (func(), bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	// 不能接受请求的情况:1 零配额 2 请求数量超过配额
+	// 不能接流的两种情况：1. 配额 <= 0（禁用）；2. 当前在途数已达到上限
 	if r.limit <= 0 || r.inflight >= r.limit {
 		return nil, false
 	}
@@ -40,6 +48,7 @@ func (r *endpointRuntime) TryAcquire() (func(), bool) {
 	return done, true
 }
 
+// Inflight 并发安全地返回当前在途请求数，供单测和可观测指标读取。
 func (r *endpointRuntime) Inflight() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()

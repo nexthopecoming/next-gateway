@@ -13,15 +13,15 @@ import (
 //
 //	{"error": {"message": "...", "type": "invalid_request_error", "param": null, "code": "invalid_request"}}
 type ErrorBody struct {
-	Error ErrorDetail `json:"error"`
+	Error ErrorDetail `json:"error"` // 错误详情外层包装对象
 }
 
 // ErrorDetail 错误详情。
 type ErrorDetail struct {
-	Message string  `json:"message"`
-	Type    string  `json:"type"`
-	Param   *string `json:"param"`
-	Code    string  `json:"code"`
+	Message string  `json:"message"` // 面向调用方的可读错误描述
+	Type    string  `json:"type"`    // OpenAI 风格错误大类（如 invalid_request_error / server_error）
+	Param   *string `json:"param"`   // 触发错误的请求参数名（无特定参数时为 null）
+	Code    string  `json:"code"`    // 稳定机器可读错误码（如 unauthorized / service_unavailable）
 }
 
 // JSON 输出 JSON 响应。

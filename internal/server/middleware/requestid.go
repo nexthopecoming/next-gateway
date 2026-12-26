@@ -13,13 +13,15 @@ const (
 	ContextKeyRequestID = "request_id"
 )
 
-// RequestID 为每个请求生成或透传请求 ID，写入响应头与 gin context。
+// RequestID 为每个请求生成或透传请求 ID，写入响应头与 gin context，便于跨日志与上游全链路追踪。
 func RequestID() gin.HandlerFunc {
 	return func(c *gin.Context) {
+		// 若调用方已携带 X-Request-ID 则沿用，否则生成新的 UUID。
 		rid := c.GetHeader(HeaderRequestID)
 		if rid == "" {
 			rid = uuid.NewString()
 		}
+
 		c.Set(ContextKeyRequestID, rid)
 		c.Header(HeaderRequestID, rid)
 		c.Next()

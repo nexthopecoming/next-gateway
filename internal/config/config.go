@@ -27,10 +27,10 @@ const (
 
 // Config 是网关的完整配置，mapstructure tag 与 yaml 键一一对应。
 type Config struct {
-	App     App     `mapstructure:"app"`
-	Server  Server  `mapstructure:"server"`
-	Log     Log     `mapstructure:"log"`
-	Gateway Gateway `mapstructure:"gateway"`
+	App     App     `mapstructure:"app"`     // 应用基础信息（名称、环境、调试开关）
+	Server  Server  `mapstructure:"server"`  // HTTP 服务端监听、超时与跨域配置
+	Log     Log     `mapstructure:"log"`     // 日志级别、格式与输出目标配置
+	Gateway Gateway `mapstructure:"gateway"` // AI 网关业务配置（鉴权、并发、调度、上游）
 }
 
 // App 描述应用自身的基础信息。
@@ -45,8 +45,10 @@ type App struct {
 
 // Server 描述 HTTP 服务的监听与超时设置。
 type Server struct {
+	// Host 监听地址，例如 0.0.0.0 或 127.0.0.1。
 	Host string `mapstructure:"host"`
-	Port int    `mapstructure:"port"`
+	// Port 监听端口（1–65535）。
+	Port int `mapstructure:"port"`
 
 	// ReadTimeout 读取整个请求（含 body）的超时时间。
 	ReadTimeout time.Duration `mapstructure:"read_timeout"`
@@ -62,18 +64,19 @@ type Server struct {
 	MaxHeaderBytes int `mapstructure:"max_header_bytes"`
 	// TrustedProxies 可信代理列表，为空表示不信任任何代理头（不解析 X-Forwarded-For）。
 	TrustedProxies []string `mapstructure:"trusted_proxies"`
-	CORS           CORS     `mapstructure:"cors"`
+	// CORS 跨域访问控制配置。
+	CORS CORS `mapstructure:"cors"`
 }
 
 // CORS 跨域配置。
 type CORS struct {
-	Enabled          bool     `mapstructure:"enabled"`
-	AllowOrigins     []string `mapstructure:"allow_origins"`
-	AllowMethods     []string `mapstructure:"allow_methods"`
-	AllowHeaders     []string `mapstructure:"allow_headers"`
-	ExposeHeaders    []string `mapstructure:"expose_headers"`
-	AllowCredentials bool     `mapstructure:"allow_credentials"`
-	MaxAge           int      `mapstructure:"max_age"`
+	Enabled          bool     `mapstructure:"enabled"`           // 是否启用 CORS 中间件
+	AllowOrigins     []string `mapstructure:"allow_origins"`     // 允许的跨域来源列表
+	AllowMethods     []string `mapstructure:"allow_methods"`     // 允许的 HTTP 方法列表
+	AllowHeaders     []string `mapstructure:"allow_headers"`     // 允许客户端携带的请求头列表
+	ExposeHeaders    []string `mapstructure:"expose_headers"`    // 允许浏览器读取的响应头列表
+	AllowCredentials bool     `mapstructure:"allow_credentials"` // 是否允许携带 Cookie 等凭据
+	MaxAge           int      `mapstructure:"max_age"`           // 预检请求（OPTIONS）缓存秒数
 }
 
 // Log 日志配置。
@@ -90,32 +93,37 @@ type Log struct {
 
 // Gateway 与 AI 网关业务相关的配置，后续 provider、路由策略在此扩展。
 type Gateway struct {
-	APIKeys       []string `mapstructure:"api_keys"`
-	MaxConcurrent int      `mapstructure:"max_concurrent"`
-	MaxBodyBytes  int64    `mapstructure:"max_body_bytes"`
+	// APIKeys 允许调用网关的 Bearer 访问密钥列表（启用上游时必填）。
+	APIKeys []string `mapstructure:"api_keys"`
+	// MaxConcurrent 网关进程级最大在途请求数，保护网关自身内存与协程。
+	MaxConcurrent int `mapstructure:"max_concurrent"`
+	// MaxBodyBytes 单次请求体最大字节数（默认 1 MiB）。
+	MaxBodyBytes int64 `mapstructure:"max_body_bytes"`
 	// DefaultProvider 默认 provider 名称，未按模型命中时使用。
 	DefaultProvider string `mapstructure:"default_provider"`
-	// RequestTimeout 转发到上游 provider 的整体超时时间。
+	// RequestTimeout 转发到上游 provider 的整体超时时间（包含流式响应）。
 	RequestTimeout time.Duration `mapstructure:"request_timeout"`
 	// Providers 上游 provider 列表。
 	Providers []Provider `mapstructure:"providers"`
-	// 调度策略
-	Scheduler              string        `mapstructure:"scheduler"`
-	StreamIdleTimeout      time.Duration `mapstructure:"stream_idle_timeout"`
+	// Scheduler 实例调度策略：round_robin | p2c | consistent_hash。
+	Scheduler string `mapstructure:"scheduler"`
+	// StreamIdleTimeout 上游流式响应的读空闲超时（0 表示不限制）。
+	StreamIdleTimeout time.Duration `mapstructure:"stream_idle_timeout"`
+	// DownstreamWriteTimeout 下游客户端单块写入期限，防慢客户端永久占槽（0 表示不限制）。
 	DownstreamWriteTimeout time.Duration `mapstructure:"downstream_write_timeout"`
 }
 
 // Provider 单个上游模型服务的配置。
 type Provider struct {
-	Name          string            `mapstructure:"name"`
-	Type          string            `mapstructure:"type"`
-	BaseURL       string            `mapstructure:"base_url"`
-	APIKey        string            `mapstructure:"api_key"`
-	Enabled       bool              `mapstructure:"enabled"`
-	Timeout       time.Duration     `mapstructure:"timeout"`
-	MaxConcurrent int               `mapstructure:"max_concurrent"` // 同时在途数
-	Models        []string          `mapstructure:"models"`
-	Headers       map[string]string `mapstructure:"headers"`
+	Name          string            `mapstructure:"name"`           // 上游实例唯一标识名称
+	Type          string            `mapstructure:"type"`           // 上游协议类型（当前支持 openai）
+	BaseURL       string            `mapstructure:"base_url"`       // 上游基础地址（含 API 前缀，如 http://127.0.0.1:9000/v1）
+	APIKey        string            `mapstructure:"api_key"`        // 调用该上游时注入的 Bearer 密钥
+	Enabled       bool              `mapstructure:"enabled"`        // 是否启用该上游实例
+	Timeout       time.Duration     `mapstructure:"timeout"`        // 单实例整体超时（0 表示继承 gateway.request_timeout）
+	MaxConcurrent int               `mapstructure:"max_concurrent"` // 单实例最大在途并发数（0 表示使用调度器默认值）
+	Models        []string          `mapstructure:"models"`         // 该实例对外提供的逻辑模型名列表
+	Headers       map[string]string `mapstructure:"headers"`        // 转发给该上游时附带的自定义请求头
 }
 
 // Default 返回配置的默认值，viper 只会覆盖配置文件中显式出现的键。

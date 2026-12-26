@@ -44,13 +44,16 @@ func New(cfg config.Log) (*zap.Logger, func() error, error) {
 	}
 
 	core := zapcore.NewCore(encoder, sink, level)
+	// Error 及以上级别自动附带堆栈，便于快速定位 5xx 或 panic 根因。
 	opts := []zap.Option{zap.AddStacktrace(zapcore.ErrorLevel)}
 	if cfg.Caller {
 		opts = append(opts, zap.AddCaller())
 	}
+
 	log := zap.New(core, opts...)
 	return log, func() error {
 		syncErr := log.Sync()
+		// 在部分终端/容器环境下，对 stdout/stderr 调用 fsync 会返回 EINVAL 或 ENOTTY，属于正常现象可忽略。
 		if errors.Is(syncErr, syscall.EINVAL) || errors.Is(syncErr, syscall.ENOTTY) {
 			syncErr = nil
 		}

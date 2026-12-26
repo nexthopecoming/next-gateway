@@ -25,7 +25,7 @@ func newTestRouter(t *testing.T, ready bool) http.Handler {
 		t.Fatal(err)
 	}
 	t.Cleanup(p.CloseIdleConnections)
-	g, err := gateway.New(gateway.Options{MaxConcurrent: 128, MaxBodyBytes: 1 << 20}, scheduler.NewRoundRobin(nil, ""), p)
+	g, err := gateway.New(scheduler.NewRoundRobin(nil, ""), p)
 	if err != nil {
 		t.Fatal(err)
 	}

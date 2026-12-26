@@ -138,3 +138,38 @@ func TestConsistentHashEmptySessionFallbackP2C(t *testing.T) {
 		t.Fatalf("want ErrModelNotFound, got %v", err)
 	}
 }
+
+// 5. 验证函数选项：自定义虚拟节点数与自定义确定性哈希函数
+func TestConsistentHashWithOptions(t *testing.T) {
+	customHash := func(key string) uint64 {
+		switch key {
+		case "a#0":
+			return 100
+		case "b#0":
+			return 200
+		default:
+			return 150 // 顺时针命中 b#0 (200)
+		}
+	}
+
+	s := NewConsistentHash(
+		[]Endpoint{
+			{ID: "a", Models: []string{"m"}},
+			{ID: "b", Models: []string{"m"}},
+		},
+		"",
+		WithVNodes(1),
+		WithHashFunc(customHash),
+		nil,
+	)
+
+	if got := len(s.pools["m"].nodes); got != 2 {
+		t.Fatalf("want 2 ring nodes (2 endpoints * 1 vnode), got %d", got)
+	}
+
+	lease, err := s.Select(SelectRequest{Model: "m", SessionID: "any"})
+	if err != nil || lease.EndpointID != "b" {
+		t.Fatalf("want endpoint b via custom hash, got %q err=%v", lease.EndpointID, err)
+	}
+	lease.Release()
+}

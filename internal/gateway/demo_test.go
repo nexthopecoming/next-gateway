@@ -15,7 +15,7 @@ import (
 	"github.com/nexthopecoming/next-gateway/internal/config"
 )
 
-// TestLocalDemo runs real loopback HTTP connections without a model or credentials.
+// TestLocalDemo 在本机回环端口运行真实 HTTP 端到端演示，无需外部模型或真实密钥。
 func TestLocalDemo(t *testing.T) {
 	canceled := make(chan string, 1)
 	mock := func(id string, delay time.Duration) http.HandlerFunc {
@@ -40,7 +40,7 @@ func TestLocalDemo(t *testing.T) {
 			w.Header().Set("Content-Type", "text/event-stream")
 			fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"content\":%q}}]}\n\n", id)
 			w.(http.Flusher).Flush()
-			// Hold the stream open so admission and cancellation have deterministic ordering.
+			// 保持流打开，使准入拒绝与取消传播的时序确定可观测。
 			<-r.Context().Done()
 			select {
 			case canceled <- id:
@@ -112,7 +112,7 @@ func TestLocalDemo(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("上游没有收到取消")
 	}
-	// Upstream cancellation can precede the gateway handler's deferred release.
+	// 上游感知取消的时刻可能略早于网关 defer 释放并发槽，因此做有界短轮询等待恢复。
 	deadline := time.Now().Add(time.Second)
 	for {
 		res := send(t.Context(), false)

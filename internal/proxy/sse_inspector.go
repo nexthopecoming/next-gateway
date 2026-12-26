@@ -14,18 +14,19 @@ const (
 
 // sseInspector 旁路解析 SSE 流，不阻塞也不篡改转发字节。
 type sseInspector struct {
-	start        time.Time
-	lineBuf      []byte
-	lineTooLong  bool
-	dataLines    []string
-	eventBytes   int
-	eventTooLong bool
+	start        time.Time // 请求开始时间，用于计算 TTFC
+	lineBuf      []byte    // 暂存跨 TCP 分片的未完整单行字节（上限 maxInspectLineBytes）
+	lineTooLong  bool      // 当前行已超限时置为 true，丢弃至下一个 '\n' 后恢复
+	dataLines    []string  // 当前 SSE 事件内累积的多行 data: 负载
+	eventBytes   int       // 当前事件累计字节数（上限 maxInspectEventBytes）
+	eventTooLong bool      // 当前事件已超限时置为 true，放弃本次事件解析防 OOM
 
-	seenDone   bool
-	hasContent bool
-	ttfc       time.Duration
+	seenDone   bool          // 是否观察到 data: [DONE] 结束事件
+	hasContent bool          // 是否已观察到首个非空文本/思考内容（命中后跳过后续 JSON 解析）
+	ttfc       time.Duration // 首个非空内容到达耗时（未命中时保持 0）
 }
 
+// newSSEInspector 为单次流式请求创建独立的旁路解析器，start 为请求入口时间（用于计算 TTFC）。
 func newSSEInspector(start time.Time) *sseInspector {
 	return &sseInspector{start: start}
 }
@@ -65,6 +66,9 @@ func (s *sseInspector) Feed(chunk []byte) {
 			s.lineBuf = append(s.lineBuf, part...)
 			line = s.lineBuf
 		} else {
+			if len(part) > maxInspectLineBytes {
+				continue
+			}
 			line = part
 		}
 
@@ -86,6 +90,8 @@ func (s *sseInspector) Finish() {
 	}
 }
 
+// handleLine 处理已剥离换行符的完整单行 SSE 文本：
+// 空行触发事件提交，冒号行视为心跳注释忽略，data: 行累积进当前事件负载并受总字节上限保护。
 func (s *sseInspector) handleLine(line []byte) {
 	// 空行代表一条 SSE 事件结束 → 调用 s.flushEvent() 返回
 	if len(line) == 0 {
@@ -120,6 +126,7 @@ func (s *sseInspector) handleLine(line []byte) {
 	s.eventBytes += len(payload)
 }
 
+// flushEvent 提交一条完整 SSE 事件：识别 [DONE] 结束标记，或在尚未命中正文前解析首个非空内容打卡 TTFC。
 func (s *sseInspector) flushEvent() {
 	defer func() {
 		s.dataLines = s.dataLines[:0]
@@ -145,8 +152,8 @@ func (s *sseInspector) flushEvent() {
 		return
 	}
 
-	// 空 4：反序列化出 choices[].delta.content / reasoning_content，
-	// 只要任意一个非空，就设置 s.hasContent = true 和 s.ttfc = time.Since(s.start)
+	// 仅在首次命中前反序列化 choices[].delta.content / reasoning_content，
+	// 任意一个非空即打卡记录 TTFC，后续分片全部跳过 JSON 解析以压低 CPU/GC 开销。
 	var chunk struct {
 		Choices []struct {
 			Delta struct {
@@ -158,6 +165,7 @@ func (s *sseInspector) flushEvent() {
 	if err := json.Unmarshal([]byte(data), &chunk); err != nil {
 		return
 	}
+
 	for _, ch := range chunk.Choices {
 		if ch.Delta.Content != "" || ch.Delta.ReasoningContent != "" {
 			s.hasContent = true

@@ -19,12 +19,12 @@ var (
 
 // Info 版本信息，可直接序列化为 /version 接口响应。
 type Info struct {
-	Version   string `json:"version"`
-	Commit    string `json:"commit"`
-	Date      string `json:"date"`
-	GoVersion string `json:"go_version"`
-	OS        string `json:"os"`
-	Arch      string `json:"arch"`
+	Version   string `json:"version"`    // 语义化版本号（如 v1.0.0 或 dev）
+	Commit    string `json:"commit"`     // 构建对应的 Git Commit 短哈希
+	Date      string `json:"date"`       // 构建时间（RFC3339 格式）
+	GoVersion string `json:"go_version"` // 编译使用的 Go 工具链版本
+	OS        string `json:"os"`         // 目标操作系统（GOOS）
+	Arch      string `json:"arch"`       // 目标 CPU 架构（GOARCH）
 }
 
 // Get 返回当前版本信息；未通过 ldflags 注入时回退到 Go 构建信息。

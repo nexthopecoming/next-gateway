@@ -35,7 +35,7 @@ func Load(path string, flags *pflag.FlagSet) (*Config, error) {
 	v.SetEnvPrefix(EnvPrefix)
 	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_", "-", "_"))
 	v.AutomaticEnv()
-	// Explicit bindings make env-only keys visible to Unmarshal, even without YAML.
+	// 显式绑定所有支持的标量与列表键，确保 YAML 中未出现该字段时环境变量仍能被 Unmarshal 读取。
 	for _, key := range environmentKeys {
 		if err := v.BindEnv(key); err != nil {
 			return nil, fmt.Errorf("绑定环境变量 %s: %w", key, err)
@@ -105,7 +105,7 @@ func resolveFile(path string) (string, error) {
 	return "", nil
 }
 
-// Structured provider entries remain YAML-only (with optional env placeholders).
+// providers 等结构化数组配置保持仅走 YAML（支持 ${ENV_VAR} 占位符注入密钥）。
 var environmentKeys = []string{
 	"app.name", "app.env", "app.debug",
 	"server.host", "server.port", "server.read_timeout", "server.read_header_timeout",
