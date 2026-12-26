@@ -153,7 +153,7 @@ func BenchmarkCopyBody(b *testing.B) {
 
 // 3. 验证 Proxy 函数选项：默认值、显式零值覆盖、自定义连接池参数与非法负数拦截
 func TestNewWithOptions(t *testing.T) {
-	p, err := New(nil,
+	p, err := New(
 		WithMaxIdleConns(128),
 		WithMaxIdleConnsPerHost(32),
 		WithResponseHeaderTimeout(0), // 显式传 0 覆盖默认 30s，表示不限制响应头超时
@@ -169,7 +169,7 @@ func TestNewWithOptions(t *testing.T) {
 			p.transport.MaxIdleConns, p.transport.MaxIdleConnsPerHost, p.transport.ResponseHeaderTimeout)
 	}
 
-	if _, err := New(nil, WithResponseHeaderTimeout(-time.Second)); err == nil {
+	if _, err := New(WithResponseHeaderTimeout(-time.Second)); err == nil {
 		t.Fatal("expected negative response header timeout to fail")
 	}
 }

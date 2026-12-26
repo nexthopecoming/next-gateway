@@ -31,7 +31,7 @@ func setup(t *testing.T, handler http.HandlerFunc, change func(*config.Config)) 
 	if err := cfg.Validate(); err != nil {
 		t.Fatal(err)
 	}
-	var targets []proxy.Target
+
 	var endpoints []scheduler.Endpoint
 	for _, p := range cfg.Gateway.Providers {
 		if !p.Enabled {
@@ -41,10 +41,16 @@ func setup(t *testing.T, handler http.HandlerFunc, change func(*config.Config)) 
 		if timeout == 0 {
 			timeout = cfg.Gateway.RequestTimeout
 		}
-		targets = append(targets, proxy.Target{ID: p.Name, BaseURL: p.BaseURL, APIKey: p.APIKey, Timeout: timeout, Headers: p.Headers, StreamIdleTimeout: cfg.Gateway.StreamIdleTimeout, DownstreamWriteTimeout: cfg.Gateway.DownstreamWriteTimeout})
-		endpoints = append(endpoints, scheduler.Endpoint{ID: p.Name, Models: p.Models, MaxConcurrent: p.MaxConcurrent})
+		endpoints = append(endpoints, scheduler.Endpoint{ID: p.Name, Models: p.Models, MaxConcurrent: p.MaxConcurrent, Target: scheduler.TargetSpec{
+			BaseURL:                p.BaseURL,
+			APIKey:                 p.APIKey,
+			Headers:                p.Headers,
+			Timeout:                timeout,
+			StreamIdleTimeout:      cfg.Gateway.StreamIdleTimeout,
+			DownstreamWriteTimeout: cfg.Gateway.DownstreamWriteTimeout,
+		}})
 	}
-	forwarder, err := proxy.New(targets)
+	forwarder, err := proxy.New()
 	if err != nil {
 		t.Fatal(err)
 	}

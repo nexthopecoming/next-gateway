@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -77,24 +76,13 @@ type Target struct {
 	DownstreamWriteTimeout time.Duration     // 下游客户端单块写入超时（0 表示不限制）
 }
 
-// upstream 是校验并规范化后的内部上游只读配置。
-type upstream struct {
-	endpointURL            string            // 预拼接好的完整转发地址（如 .../v1/chat/completions）
-	apiKey                 string            // 上游 Bearer 密钥（为空时不注入 Authorization 头，兼容免鉴权本地引擎）
-	headers                map[string]string // 深拷贝后的自定义请求头，运行期只读并发安全
-	timeout                time.Duration     // 整体请求超时
-	streamIdleTimeout      time.Duration     // 上游流式读空闲超时
-	downstreamWriteTimeout time.Duration     // 下游单块写入超时
-}
-
 // Proxy 在所有上游目标间共享同一个 http.Transport 连接池，支持高并发安全调用。
 type Proxy struct {
-	transport *http.Transport     // 全局共享连接池（复用 TCP/TLS 连接，统一控制响应头超时）
-	upstreams map[string]upstream // 实例 ID 到上游配置的只读映射表
+	transport *http.Transport // 全局共享连接池（复用 TCP/TLS 连接，统一控制响应头超时）
 }
 
-// New 校验上游目标列表并构建共享连接池的 Proxy；可选参数通过 Option 覆盖默认值。
-func New(targets []Target, opts ...Option) (*Proxy, error) {
+// New 构建共享连接池的无状态 Proxy；可选参数通过 Option 覆盖默认值。
+func New(opts ...Option) (*Proxy, error) {
 	to := transportOptions{
 		maxIdleConns:          defaultMaxIdleConns,
 		maxIdleConnsPerHost:   defaultMaxIdleConnsPerHost,
@@ -109,28 +97,6 @@ func New(targets []Target, opts ...Option) (*Proxy, error) {
 		return nil, errors.New("invalid proxy transport options")
 	}
 
-	// URL ID Timeout 去重校验逻辑
-	parsed := make(map[string]*url.URL, len(targets))
-	for _, p := range targets {
-		u, err := url.Parse(p.BaseURL)
-		if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-			return nil, fmt.Errorf("invalid base URL for endpoint %q", p.ID)
-		}
-		if p.ID == "" || p.Timeout <= 0 {
-			return nil, fmt.Errorf("invalid ID or timeout for endpoint %q", p.ID)
-		}
-		if _, ok := parsed[p.ID]; ok {
-			return nil, fmt.Errorf("duplicate endpoint %q", p.ID)
-		}
-		if p.StreamIdleTimeout < 0 {
-			return nil, fmt.Errorf("stream_idle_timeout < 0")
-		}
-		if p.DownstreamWriteTimeout < 0 {
-			return nil, fmt.Errorf("downstream_write_timeout < 0")
-		}
-		parsed[p.ID] = u
-	}
-
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.MaxIdleConns = to.maxIdleConns
 	transport.MaxIdleConnsPerHost = to.maxIdleConnsPerHost
@@ -138,38 +104,26 @@ func New(targets []Target, opts ...Option) (*Proxy, error) {
 
 	result := &Proxy{
 		transport: transport,
-		upstreams: make(map[string]upstream, len(targets)),
-	}
-
-	for _, p := range targets {
-		result.upstreams[p.ID] = upstream{
-			endpointURL:            strings.TrimRight(p.BaseURL, "/") + "/chat/completions",
-			apiKey:                 p.APIKey,
-			headers:                maps.Clone(p.Headers), // 保证 u.headers 运行期永远只读、天然并发安全
-			timeout:                p.Timeout,
-			streamIdleTimeout:      p.StreamIdleTimeout,
-			downstreamWriteTimeout: p.DownstreamWriteTimeout,
-		}
 	}
 
 	return result, nil
 }
 
 // Forward 继承下游取消信号并施加单实例整体超时，完成白名单头清洗、流式转发与结果归类。
-func (p *Proxy) Forward(w http.ResponseWriter, r *http.Request, id string) Result {
+func (p *Proxy) Forward(w http.ResponseWriter, r *http.Request, target Target) Result {
 	start := time.Now()
-	u, ok := p.upstreams[id]
-	if !ok {
+	if err := ValidateTarget(target); err != nil {
 		writeJSONError(w, http.StatusServiceUnavailable, "server_error", "service_unavailable", "selected endpoint is unavailable")
 		return Result{StatusCode: http.StatusServiceUnavailable, Outcome: OutcomeUpstreamError}
 	}
+	endpointURL := strings.TrimRight(target.BaseURL, "/") + "/chat/completions"
 
 	// 继承下游取消信号并派生整体超时 ctx
-	ctx, cancel := context.WithTimeout(r.Context(), u.timeout)
+	ctx, cancel := context.WithTimeout(r.Context(), target.Timeout)
 	defer cancel()
 
 	// 构造发往上游的新请求（用 http.NewRequestWithContext，保留 r.Body 与 r.ContentLength）
-	outReq, err := http.NewRequestWithContext(ctx, r.Method, u.endpointURL, r.Body)
+	outReq, err := http.NewRequestWithContext(ctx, r.Method, endpointURL, r.Body)
 	if err != nil {
 		writeJSONError(w, http.StatusBadGateway, "api_error", "upstream_error", "upstream request failed")
 		return Result{StatusCode: http.StatusBadGateway, Outcome: OutcomeUpstreamError}
@@ -178,12 +132,12 @@ func (p *Proxy) Forward(w http.ResponseWriter, r *http.Request, id string) Resul
 
 	// 只放行白名单请求头，绝不复制客户端原始 r.Header（防止 Cookie / X-Session-ID / 网关密钥越界透传）。
 	// 先写自定义 headers，再写网关强约束头，避免配置误覆盖 Authorization 与 X-Request-ID。
-	for k, v := range u.headers {
+	for k, v := range target.Headers {
 		outReq.Header.Set(k, v)
 	}
 	outReq.Header.Set("Content-Type", "application/json")
-	if u.apiKey != "" {
-		outReq.Header.Set("Authorization", "Bearer "+u.apiKey)
+	if target.APIKey != "" {
+		outReq.Header.Set("Authorization", "Bearer "+target.APIKey)
 	}
 	outReq.Header.Set("X-Request-ID", r.Header.Get("X-Request-ID"))
 
@@ -221,7 +175,7 @@ func (p *Proxy) Forward(w http.ResponseWriter, r *http.Request, id string) Resul
 	w.WriteHeader(resp.StatusCode)
 
 	flushEachChunk := isEventStream(resp.Header.Get("Content-Type"))
-	stats := copyBody(w, resp.Body, flushEachChunk, start, u.streamIdleTimeout, u.downstreamWriteTimeout, cancel)
+	stats := copyBody(w, resp.Body, flushEachChunk, start, target.StreamIdleTimeout, target.DownstreamWriteTimeout, cancel)
 
 	return Result{
 		StatusCode: resp.StatusCode,
@@ -353,3 +307,21 @@ func writeJSONError(w http.ResponseWriter, status int, errType, code, message st
 
 // CloseIdleConnections 在 HTTP 服务排空完成后释放连接池中的空闲连接。
 func (p *Proxy) CloseIdleConnections() { p.transport.CloseIdleConnections() }
+
+// ValidateTarget 校验单个转发目标的 URL 与超时配置是否合法。
+func ValidateTarget(t Target) error {
+	u, err := url.Parse(t.BaseURL)
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("invalid base URL for endpoint %q", t.ID)
+	}
+	if t.ID == "" || t.Timeout <= 0 {
+		return fmt.Errorf("invalid ID or timeout for endpoint %q", t.ID)
+	}
+	if t.StreamIdleTimeout < 0 {
+		return fmt.Errorf("stream_idle_timeout < 0")
+	}
+	if t.DownstreamWriteTimeout < 0 {
+		return fmt.Errorf("downstream_write_timeout < 0")
+	}
+	return nil
+}

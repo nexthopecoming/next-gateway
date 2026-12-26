@@ -37,7 +37,6 @@ func New(cfg *config.Config) (*App, error) {
 	}
 
 	// 将已启用的 provider 配置拆分为转发目标与调度实例清单。
-	var targets []proxy.Target
 	var endpoints []scheduler.Endpoint
 	for _, p := range cfg.Gateway.Providers {
 		if !p.Enabled {
@@ -48,23 +47,21 @@ func New(cfg *config.Config) (*App, error) {
 			timeout = cfg.Gateway.RequestTimeout
 		}
 
-		targets = append(targets, proxy.Target{
-			ID:                     p.Name,
-			BaseURL:                p.BaseURL,
-			APIKey:                 p.APIKey,
-			Headers:                p.Headers,
-			Timeout:                timeout,
-			StreamIdleTimeout:      cfg.Gateway.StreamIdleTimeout,
-			DownstreamWriteTimeout: cfg.Gateway.DownstreamWriteTimeout,
-		})
 		endpoints = append(endpoints, scheduler.Endpoint{
 			ID:            p.Name,
+			Generation:    1,
 			Models:        p.Models,
 			MaxConcurrent: p.MaxConcurrent,
+			Target: scheduler.TargetSpec{BaseURL: p.BaseURL,
+				APIKey:                 p.APIKey,
+				Headers:                p.Headers,
+				Timeout:                timeout,
+				StreamIdleTimeout:      cfg.Gateway.StreamIdleTimeout,
+				DownstreamWriteTimeout: cfg.Gateway.DownstreamWriteTimeout},
 		})
 	}
 
-	forwarder, err := proxy.New(targets)
+	forwarder, err := proxy.New()
 	if err != nil {
 		return nil, errors.Join(err, closeLog())
 	}

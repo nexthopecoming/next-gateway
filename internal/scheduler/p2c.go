@@ -8,8 +8,8 @@ import (
 // 每次随机抽取 2 个不同候选比较本地在途利用率（inflight / limit），既能在慢节点混合场景下避让高负载实例，
 // 又能通过随机抽样打散多网关副本之间的决策相关性，避免新节点上线时发生惊群效应。
 type P2C struct {
-	pools    map[string][]*endpointRuntime // 按模型名索引的候选实例运行态列表
-	fallback *endpointRuntime              // 未命中模型时的可选兜底实例运行态（未配置为 nil）
+	pools    map[string][]member // 按模型名索引的候选实例运行态列表
+	fallback *member             // 未命中模型时的可选兜底实例运行态（未配置为 nil）
 }
 
 // NewP2C 根据静态实例列表和可选兜底实例构建 P2C 调度器。
@@ -20,7 +20,7 @@ func NewP2C(endpoints []Endpoint, fallback string) *P2C {
 
 // pickTwo 从候选中随机抽取两个不同下标，返回利用率更低者的下标。
 // 利用率排序仅作启发式优先尝试；真正占槽和 TOCTOU 防护由调用方的 TryAcquire 负责。
-func pickTwo(candidates []*endpointRuntime) (int, bool) {
+func pickTwo(candidates []member) (int, bool) {
 	n := len(candidates)
 	switch n {
 	case 0:
@@ -36,7 +36,7 @@ func pickTwo(candidates []*endpointRuntime) (int, bool) {
 	}
 
 	// 抽样顺序本身随机，利用率平局时直接保留第一个
-	if candidates[j].utilization() < candidates[i].utilization() {
+	if candidates[j].rt.utilization() < candidates[i].rt.utilization() {
 		return j, true
 	}
 	return i, true
@@ -51,12 +51,12 @@ func (s *P2C) Select(req SelectRequest) (Lease, error) {
 			return Lease{}, ErrModelNotFound
 		}
 
-		done, ok := s.fallback.TryAcquire()
+		done, ok := s.fallback.rt.TryAcquire()
 		if !ok {
 			return Lease{}, ErrNoAvailableEndpoint
 		}
 
-		return Lease{EndpointID: s.fallback.id, Release: done}, nil
+		return s.fallback.lease(done), nil
 	}
 
 	return selectP2C(candidates)
@@ -68,15 +68,15 @@ func (s *P2C) Models() []string {
 }
 
 // selectP2C 抽成包内公共函数，同时供 P2C 与一致性哈希（无 SessionID 回退）复用。
-func selectP2C(candidates []*endpointRuntime) (Lease, error) {
+func selectP2C(candidates []member) (Lease, error) {
 	idx, ok := pickTwo(candidates)
 	if !ok {
 		return Lease{}, ErrNoAvailableEndpoint
 	}
 
 	// 1. 优先尝试 pickTwo 选出的低利用率候选
-	if done, ok := candidates[idx].TryAcquire(); ok {
-		return Lease{EndpointID: candidates[idx].id, Release: done}, nil
+	if done, ok := candidates[idx].rt.TryAcquire(); ok {
+		return candidates[idx].lease(done), nil
 	}
 
 	// 2. 若满载或并发抢输（TOCTOU），从随机起点线性扫描剩余候选最多一圈（跳过 idx）：
@@ -88,8 +88,8 @@ func selectP2C(candidates []*endpointRuntime) (Lease, error) {
 		if k == idx {
 			continue
 		}
-		if done, ok := candidates[k].TryAcquire(); ok {
-			return Lease{EndpointID: candidates[k].id, Release: done}, nil
+		if done, ok := candidates[k].rt.TryAcquire(); ok {
+			return candidates[k].lease(done), nil
 		}
 	}
 

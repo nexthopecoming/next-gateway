@@ -20,7 +20,7 @@ func newTestRouter(t *testing.T, ready bool) http.Handler {
 	t.Helper()
 	cfg := config.Default()
 	cfg.App.Debug = false
-	p, err := proxy.New(nil)
+	p, err := proxy.New()
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -6,10 +6,18 @@ import "sync"
 // 采用实例级短锁（而非单原子 CAS），是为了后续在同一临界区内联合原子校验 draining/healthy/熔断探测名额；
 // 锁内只做纳秒级内存判断，绝不执行网络 I/O。
 type endpointRuntime struct {
-	id       string     // 实例唯一标识，创建后只读
+	id         string // 实例唯一标识，创建后只读
+	generation uint64 // 实例第几代（只读）
+
 	mu       sync.Mutex // 保护 inflight 及后续排空/健康状态
 	inflight int        // 当前已选中该实例且尚未结束的请求数（包含进行中的 SSE 长流）
 	limit    int        // 单实例并发上限，创建后只读；<= 0 表示不可接流（禁用/零配额）
+	ready    bool       // 是否接流（可来回切换）
+	draining bool       // 是否即将下线（一旦 true 不可逆）
+}
+
+func newEndpointRuntime(id string, generation uint64, limit int) *endpointRuntime {
+	return &endpointRuntime{id: id, generation: generation, limit: limit, ready: true}
 }
 
 // utilization 返回归一化负载占比（inflight / limit），供 P2C 在异构容量机器间公平排序。
@@ -17,7 +25,7 @@ type endpointRuntime struct {
 func (r *endpointRuntime) utilization() float64 {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.limit <= 0 {
+	if r.limit <= 0 || r.draining || !r.ready {
 		return 1
 	}
 	return float64(r.inflight) / float64(r.limit)
@@ -32,8 +40,8 @@ func (r *endpointRuntime) TryAcquire() (func(), bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	// 不能接流的两种情况：1. 配额 <= 0（禁用）；2. 当前在途数已达到上限
-	if r.limit <= 0 || r.inflight >= r.limit {
+	// 不能接流的四种情况：1. 配额 <= 0（禁用）；2. 当前在途数已达到上限; 3. 已下线; 4. 暂停接流
+	if r.limit <= 0 || r.inflight >= r.limit || r.draining || !r.ready {
 		return nil, false
 	}
 
@@ -54,4 +62,16 @@ func (r *endpointRuntime) Inflight() int {
 	defer r.mu.Unlock()
 
 	return r.inflight
+}
+
+func (r *endpointRuntime) Drain() {
+	r.mu.Lock()
+	r.draining = true
+	r.mu.Unlock()
+}
+
+func (r *endpointRuntime) SetReady(ready bool) {
+	r.mu.Lock()
+	r.ready = ready
+	r.mu.Unlock()
 }
