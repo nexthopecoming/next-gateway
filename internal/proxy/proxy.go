@@ -99,11 +99,12 @@ func New(targets []Target) (*Proxy, error) {
 }
 
 // Forward retains downstream cancellation and applies the selected endpoint's deadline.
-func (p *Proxy) Forward(w http.ResponseWriter, r *http.Request, id string) {
+func (p *Proxy) Forward(w http.ResponseWriter, r *http.Request, id string) Result {
+	start := time.Now()
 	u, ok := p.upstreams[id]
 	if !ok {
 		writeJSONError(w, http.StatusServiceUnavailable, "server_error", "service_unavailable", "selected endpoint is unavailable")
-		return
+		return Result{StatusCode: http.StatusServiceUnavailable, Outcome: OutcomeUpstreamError}
 	}
 
 	// 继承下游取消信号并派生整体超时 ctx
@@ -114,7 +115,7 @@ func (p *Proxy) Forward(w http.ResponseWriter, r *http.Request, id string) {
 	outReq, err := http.NewRequestWithContext(ctx, r.Method, u.endpointURL, r.Body)
 	if err != nil {
 		writeJSONError(w, http.StatusBadGateway, "api_error", "upstream_error", "upstream request failed")
-		return
+		return Result{StatusCode: http.StatusBadGateway, Outcome: OutcomeUpstreamError}
 	}
 	outReq.ContentLength = r.ContentLength
 
@@ -133,16 +134,16 @@ func (p *Proxy) Forward(w http.ResponseWriter, r *http.Request, id string) {
 	if err != nil {
 		// 客户端自己先取消了
 		if r.Context().Err() != nil {
-			return
+			return Result{Outcome: OutcomeClientCanceled}
 		}
 		var netErr net.Error
 		// 把「整体超时」和「等响应头超时」都准确归到 504
 		if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
 			writeJSONError(w, http.StatusGatewayTimeout, "api_error", "request_timeout", "upstream request timeout")
-			return
+			return Result{StatusCode: http.StatusGatewayTimeout, Outcome: OutcomeUpstreamTimeout}
 		}
 		writeJSONError(w, http.StatusBadGateway, "api_error", "upstream_error", "upstream request failed")
-		return
+		return Result{StatusCode: http.StatusBadGateway, Outcome: OutcomeUpstreamError}
 	}
 	defer resp.Body.Close()
 
@@ -158,14 +159,30 @@ func (p *Proxy) Forward(w http.ResponseWriter, r *http.Request, id string) {
 	w.WriteHeader(resp.StatusCode)
 
 	flushEachChunk := isEventStream(resp.Header.Get("Content-Type"))
-	_ = copyBody(w, resp.Body, flushEachChunk, u.StreamIdleTimeout, u.DownstreamWriteTimeout, cancel)
+	stats := copyBody(w, resp.Body, flushEachChunk, start, u.StreamIdleTimeout, u.DownstreamWriteTimeout, cancel)
+	return Result{
+		StatusCode: resp.StatusCode,
+		Stream:     flushEachChunk,
+		Outcome:    classifyOutcome(r.Context().Err(), resp.StatusCode, flushEachChunk, stats),
+		TTFC:       stats.ttfc,
+		BytesSent:  stats.bytesSent,
+	}
 }
 
-func copyBody(dst http.ResponseWriter, src io.Reader, flushEachChunk bool, idleTimeout time.Duration, writeTimeout time.Duration, cancelUpstream context.CancelFunc) error {
+func copyBody(dst http.ResponseWriter, src io.Reader, flushEachChunk bool, start time.Time, idleTimeout time.Duration, writeTimeout time.Duration, cancelUpstream context.CancelFunc) (stats copyStats) {
 	bufPtr := bufferPool.Get().(*[streamBufferSize]byte)
 	defer bufferPool.Put(bufPtr)
 
 	buf := bufPtr[:]
+
+	var inspactor *sseInspector
+	if flushEachChunk {
+		inspactor = newSSEInspector(start)
+		defer func() {
+			stats.ttfc = inspactor.ttfc
+			stats.seenDone = inspactor.seenDone
+		}()
+	}
 
 	controller := http.NewResponseController(dst)
 	// Server.WriteTimeout 为 0 以兼容长 SSE 流，但写每块前会刷新写期限防慢客户端永久占槽；
@@ -204,31 +221,45 @@ func copyBody(dst http.ResponseWriter, src io.Reader, flushEachChunk bool, idleT
 			// 写下游前逐块刷新写期限：健康长流每吐一块即续命，卡死不收包的慢客户端超期后立刻报错退场并释放槽位。
 			if writeTimeout > 0 {
 				if err := controller.SetWriteDeadline(time.Now().Add(writeTimeout)); err != nil && !errors.Is(err, http.ErrNotSupported) {
-					return err
+					stats.writeErr = err
+					return stats
 				}
 			}
 
 			// 必须检查 Write/Flush 错误：下游断开或写超时立即 return，触发外层 defer resp.Body.Close() 与 cancel() 掐断上游推理。
 			if _, writeErr := dst.Write(buf[:n]); writeErr != nil {
-				return writeErr
+				stats.writeErr = writeErr
+				return stats
 			}
+			// 写成功之后累计字节数，并顺手喂给SSE 旁路检查器
+			stats.bytesSent += int64(n)
+			if inspactor != nil {
+				inspactor.Feed(buf[:n])
+			}
+
 			if flushEachChunk {
 				if flushErr := controller.Flush(); flushErr != nil && !errors.Is(flushErr, http.ErrNotSupported) {
-					return flushErr
+					stats.writeErr = flushErr
+					return stats
 				}
 			}
 		}
 
 		if errors.Is(readErr, io.EOF) {
-			return nil
+			if inspactor != nil {
+				inspactor.Finish()
+			}
+			return stats
 		}
 		if readErr != nil {
 			// 定时器触发 cancelUpstream() 与客户端主动取消都会让 src.Read 返回 context.Canceled，
 			// 依靠 idleTimedOut 原子标记精准区分“上游假死（故障）”与“客户端取消（非上游故障）”。
 			if idleTimedOut.Load() {
-				return ErrUpstreamIdleTimeout
+				stats.readErr = ErrUpstreamIdleTimeout
+			} else {
+				stats.readErr = readErr
 			}
-			return readErr
+			return stats
 		}
 	}
 }

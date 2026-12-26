@@ -63,7 +63,7 @@ func New(cfg *config.Config) (*App, error) {
 		selector = scheduler.NewRoundRobin(endpoints, cfg.Gateway.DefaultProvider)
 	}
 
-	g, err := gateway.New(gateway.Options{APIKeys: cfg.Gateway.APIKeys, MaxConcurrent: cfg.Gateway.MaxConcurrent, MaxBodyBytes: cfg.Gateway.MaxBodyBytes}, selector, forwarder)
+	g, err := gateway.New(gateway.Options{APIKeys: cfg.Gateway.APIKeys, MaxConcurrent: cfg.Gateway.MaxConcurrent, MaxBodyBytes: cfg.Gateway.MaxBodyBytes, Logger: log}, selector, forwarder)
 	if err != nil {
 		return nil, errors.Join(err, cleanup())
 	}

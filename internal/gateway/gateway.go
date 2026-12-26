@@ -10,11 +10,14 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/nexthopecoming/next-gateway/internal/errcode"
+	"github.com/nexthopecoming/next-gateway/internal/proxy"
 	"github.com/nexthopecoming/next-gateway/internal/response"
 	"github.com/nexthopecoming/next-gateway/internal/scheduler"
+	"go.uber.org/zap"
 )
 
 // Selector is the routing dependency consumed by the HTTP gateway.
@@ -25,13 +28,14 @@ type Selector interface {
 
 // Forwarder sends a request to the endpoint selected by Selector.
 type Forwarder interface {
-	Forward(http.ResponseWriter, *http.Request, string)
+	Forward(http.ResponseWriter, *http.Request, string) proxy.Result
 }
 
 type Options struct {
 	APIKeys       []string
 	MaxConcurrent int
 	MaxBodyBytes  int64
+	Logger        *zap.Logger
 }
 
 type Gateway struct {
@@ -40,11 +44,16 @@ type Gateway struct {
 	forwarder Forwarder
 	slots     chan struct{}
 	maxBody   int64
+	log       *zap.Logger
 }
 
 func New(opts Options, selector Selector, forwarder Forwarder) (*Gateway, error) {
 	if opts.MaxConcurrent <= 0 || opts.MaxBodyBytes <= 0 || selector == nil || forwarder == nil {
 		return nil, errors.New("invalid gateway limits or missing dependencies")
+	}
+
+	if opts.Logger == nil {
+		opts.Logger = zap.NewNop()
 	}
 	g := &Gateway{
 		keys:      make([][32]byte, 0, len(opts.APIKeys)),
@@ -52,6 +61,7 @@ func New(opts Options, selector Selector, forwarder Forwarder) (*Gateway, error)
 		forwarder: forwarder,
 		slots:     make(chan struct{}, opts.MaxConcurrent),
 		maxBody:   opts.MaxBodyBytes,
+		log:       opts.Logger,
 	}
 	for _, key := range opts.APIKeys {
 		if strings.TrimSpace(key) == "" {
@@ -91,6 +101,7 @@ func (g *Gateway) Models(c *gin.Context) {
 }
 
 func (g *Gateway) Chat(c *gin.Context) {
+	start := time.Now()
 	// Admit before reading the body to bound memory even for malformed requests.
 	select {
 	case g.slots <- struct{}{}:
@@ -139,5 +150,21 @@ func (g *Gateway) Chat(c *gin.Context) {
 	r.Body = io.NopCloser(bytes.NewReader(body))
 	r.ContentLength = int64(len(body))
 	r.Header.Set("X-Request-ID", c.Writer.Header().Get("X-Request-ID"))
-	g.forwarder.Forward(c.Writer, r, lease.EndpointID)
+	res := g.forwarder.Forward(c.Writer, r, lease.EndpointID)
+	fields := []zap.Field{
+		zap.String("request_id", c.Writer.Header().Get("X-Request-ID")),
+		zap.String("model", request.Model),
+		zap.String("endpoint", lease.EndpointID),
+		zap.Int("status", res.StatusCode),
+		zap.Bool("stream", res.Stream),
+		zap.String("outcome", string(res.Outcome)),
+		zap.Duration("ttfc", res.TTFC),
+		zap.Int64("bytes_sent", res.BytesSent),
+		zap.Duration("latency", time.Since(start)),
+	}
+	if res.Outcome == proxy.OutcomeOK || res.Outcome == proxy.OutcomeClientCanceled {
+		g.log.Info("chat request completed", fields...)
+	} else {
+		g.log.Warn("chat request completed", fields...)
+	}
 }
