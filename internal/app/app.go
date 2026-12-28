@@ -5,10 +5,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 
 	"go.uber.org/zap"
 
 	"github.com/nexthopecoming/next-gateway/internal/config"
+	"github.com/nexthopecoming/next-gateway/internal/discovery"
 	"github.com/nexthopecoming/next-gateway/internal/gateway"
 	"github.com/nexthopecoming/next-gateway/internal/logger"
 	"github.com/nexthopecoming/next-gateway/internal/proxy"
@@ -19,10 +21,11 @@ import (
 
 // App 持有全局依赖，是进程内唯一运行的应用实例。
 type App struct {
-	cfg     *config.Config // 启动加载并校验通过的完整配置
-	log     *zap.Logger    // 全局结构化日志实例
-	srv     *server.Server // HTTP 服务实例，管理监听与优雅关闭
-	cleanup func() error   // 退出时统一执行的资源清理函数（关闭空闲连接与日志句柄）
+	cfg     *config.Config     // 启动加载并校验通过的完整配置
+	log     *zap.Logger        // 全局结构化日志实例
+	srv     *server.Server     // HTTP 服务实例，管理监听与优雅关闭
+	watcher *discovery.Watcher // 可选的动态服务发现监听协程（静态模式为 nil）
+	cleanup func() error       // 退出时统一执行的资源清理函数（关闭空闲连接与日志句柄）
 }
 
 // New 初始化日志与 HTTP 服务；后续 provider、缓存、限流器等依赖也在此装配。
@@ -38,27 +41,31 @@ func New(cfg *config.Config) (*App, error) {
 
 	// 将已启用的 provider 配置拆分为转发目标与调度实例清单。
 	var endpoints []scheduler.Endpoint
-	for _, p := range cfg.Gateway.Providers {
-		if !p.Enabled {
-			continue
-		}
-		timeout := p.Timeout
-		if timeout == 0 {
-			timeout = cfg.Gateway.RequestTimeout
-		}
+	if !cfg.Gateway.Discovery.Etcd.Enabled {
+		for _, p := range cfg.Gateway.Providers {
+			if !p.Enabled {
+				continue
+			}
+			timeout := p.Timeout
+			if timeout == 0 {
+				timeout = cfg.Gateway.RequestTimeout
+			}
 
-		endpoints = append(endpoints, scheduler.Endpoint{
-			ID:            p.Name,
-			Generation:    1,
-			Models:        p.Models,
-			MaxConcurrent: p.MaxConcurrent,
-			Target: scheduler.TargetSpec{BaseURL: p.BaseURL,
-				APIKey:                 p.APIKey,
-				Headers:                p.Headers,
-				Timeout:                timeout,
-				StreamIdleTimeout:      cfg.Gateway.StreamIdleTimeout,
-				DownstreamWriteTimeout: cfg.Gateway.DownstreamWriteTimeout},
-		})
+			endpoints = append(endpoints, scheduler.Endpoint{
+				ID:            p.Name,
+				Generation:    1,
+				Models:        p.Models,
+				MaxConcurrent: p.MaxConcurrent,
+				Target: scheduler.TargetSpec{
+					BaseURL:                p.BaseURL,
+					APIKey:                 p.APIKey,
+					Headers:                p.Headers,
+					Timeout:                timeout,
+					StreamIdleTimeout:      cfg.Gateway.StreamIdleTimeout,
+					DownstreamWriteTimeout: cfg.Gateway.DownstreamWriteTimeout,
+				},
+			})
+		}
 	}
 
 	forwarder, err := proxy.New()
@@ -100,6 +107,42 @@ func New(cfg *config.Config) (*App, error) {
 		return nil, errors.Join(err, cleanup())
 	}
 
+	var watcher *discovery.Watcher
+	if etcdCfg := cfg.Gateway.Discovery.Etcd; etcdCfg.Enabled {
+		store, err := discovery.NewEtcdStore(etcdCfg.Endpoints, etcdCfg.DialTimeout)
+		if err != nil {
+			return nil, errors.Join(err, cleanup())
+		}
+
+		// 把 etcd client.Close() 串进统一 cleanup（先关 etcd，再关连接池和日志）
+		prevCleanup := cleanup
+		cleanup = func() error {
+			return errors.Join(store.Close(), prevCleanup())
+		}
+
+		watcher, err = discovery.NewWatcher(
+			store,
+			etcdCfg.Prefix,
+			registry.Update, // 直接把 Registry.Update 注入给 Watcher！
+			discovery.WithDefaultTimeout(cfg.Gateway.RequestTimeout),
+			discovery.WithStreamIdleTimeout(cfg.Gateway.StreamIdleTimeout),
+			discovery.WithDownstreamWriteTimeout(cfg.Gateway.DownstreamWriteTimeout),
+			discovery.WithUpstreamAPIKeys(etcdCfg.UpstreamAPIKeys),
+			discovery.WithLogger(log),
+		)
+		if err != nil {
+			return nil, errors.Join(err, cleanup())
+		}
+
+		// 启动 HTTP 端口前先做首轮全量对齐：连不上 etcd 直接快速失败，连得上则冷启动零 404
+		syncCtx, cancel := context.WithTimeout(context.Background(), etcdCfg.DialTimeout)
+		err = watcher.SyncOnce(syncCtx)
+		cancel()
+		if err != nil {
+			return nil, errors.Join(fmt.Errorf("initial etcd sync failed: %w", err), cleanup())
+		}
+	}
+
 	g, err := gateway.New(
 		registry,
 		forwarder,
@@ -112,7 +155,7 @@ func New(cfg *config.Config) (*App, error) {
 		return nil, errors.Join(err, cleanup())
 	}
 
-	a := &App{cfg: cfg, log: log, cleanup: cleanup}
+	a := &App{cfg: cfg, log: log, watcher: watcher, cleanup: cleanup}
 	// 就绪探针闭包在构造完成且 a.srv 赋值之后才会被首次调用。
 	router := server.NewRouter(cfg, log, func() bool { return a.srv.Ready() }, g)
 	a.srv = server.New(cfg.Server, log, router)
@@ -131,12 +174,30 @@ func (a *App) Run(ctx context.Context) error {
 		return errors.Join(err, a.cleanup())
 	}
 
+	var watchWG sync.WaitGroup
+	var cancelWatch context.CancelFunc
+	if a.watcher != nil {
+		var watchCtx context.Context
+		watchCtx, cancelWatch = context.WithCancel(context.Background())
+		watchWG.Add(1)
+		go func() {
+			defer watchWG.Done()
+			if err := a.watcher.Run(watchCtx); err != nil && !errors.Is(err, context.Canceled) {
+				a.log.Error("discovery watcher stopped unexpectedly", zap.Error(err))
+			}
+		}()
+	}
+
 	var runErr error
 	select {
 	case <-ctx.Done():
 		a.log.Info("shutdown signal received")
 	case runErr = <-a.srv.Err():
 		a.log.Error("http server stopped unexpectedly", zap.Error(runErr))
+	}
+
+	if cancelWatch != nil {
+		cancelWatch()
 	}
 
 	// 使用独立 ctx，保证关闭流程不受已取消的 ctx 影响，同时有超时兜底。
@@ -151,6 +212,8 @@ func (a *App) Run(ctx context.Context) error {
 	} else {
 		a.log.Info("http server stopped")
 	}
+
+	watchWG.Wait()
 
 	a.log.Info("goodbye", zap.String("app", a.cfg.App.Name))
 	return errors.Join(runErr, a.cleanup())

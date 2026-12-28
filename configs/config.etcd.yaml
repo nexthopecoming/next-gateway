@@ -1,0 +1,32 @@
+# etcd 动态服务发现本地演示配置：
+# 配合 docker-compose.etcd.yaml 使用，上游实例通过 etcdctl 实时注册、摘流、换代与下线。
+app:
+  name: next-gateway
+  env: dev
+
+server:
+  host: 127.0.0.1
+  port: 8080
+
+log:
+  level: info
+  format: console
+
+gateway:
+  api_keys: ["${GATEWAY_API_KEY:-demo-secret}"]
+  scheduler: p2c
+  max_concurrent: 128
+  max_body_bytes: 1048576
+  request_timeout: 120s
+  stream_idle_timeout: 30s
+  downstream_write_timeout: 10s
+  discovery:
+    etcd:
+      enabled: true
+      endpoints: ["127.0.0.1:2379"]
+      prefix: "/next-gateway/v1/endpoints/"
+      dial_timeout: 5s
+      # 上游密钥保留在本地配置，绝不写入 etcd 明文
+      upstream_api_keys:
+        ep-1: "${UPSTREAM_API_KEY_1:-}"
+        ep-2: "${UPSTREAM_API_KEY_2:-}"

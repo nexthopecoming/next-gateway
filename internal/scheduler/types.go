@@ -35,7 +35,7 @@ type TargetSpec struct {
 	DownstreamWriteTimeout time.Duration     // 下游单块写入超时
 }
 
-// Endpoint 描述一个静态上游实例的成员信息与单实例并发上限。
+// Endpoint 描述单个上游实例（静态配置或动态发现）的成员信息与单实例并发上限。
 type Endpoint struct {
 	ID            string         // 上游实例唯一标识
 	Generation    uint64         // 实例代数（动态换代时递增）
@@ -51,16 +51,24 @@ type SelectRequest struct {
 	SessionID string // 可选会话标识（来自 X-Session-ID），用于一致性哈希会话亲和
 }
 
-// member 把可变运行态 rt 与本快照不可变目标配置 target 绑在一起
+// member 把可变运行态 rt 与本快照不可变目标配置 target 绑定在一起：
+// 同代热更新地址/Header/超时时可复用旧 rt 保留 inflight，同时无锁读取新快照的 target。
 type member struct {
-	rt     *endpointRuntime
-	target TargetSpec
+	rt     *endpointRuntime // 指向该代物理实例的并发与生命周期运行态
+	target TargetSpec       // 本快照内只读的转发目标配置
 }
 
+// lease 基于当前成员运行态与只读目标配置构造返回给网关的数据面租约。
 func (m member) lease(done func()) Lease {
-	return Lease{EndpointID: m.rt.id, Generation: m.rt.generation, Target: m.target, Release: done}
+	return Lease{
+		EndpointID: m.rt.id,
+		Generation: m.rt.generation,
+		Target:     m.target,
+		Release:    done,
+	}
 }
 
+// cloneTarget 深拷贝自定义请求头 map，防止外部修改导致并发读写竞争。
 func cloneTarget(t TargetSpec) TargetSpec {
 	t.Headers = maps.Clone(t.Headers)
 	return t

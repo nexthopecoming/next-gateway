@@ -9,13 +9,14 @@ type endpointRuntime struct {
 	id         string // 实例唯一标识，创建后只读
 	generation uint64 // 实例第几代（只读）
 
-	mu       sync.Mutex // 保护 inflight 及后续排空/健康状态
+	mu       sync.Mutex // 保护 inflight、limit 及排空/健康状态
 	inflight int        // 当前已选中该实例且尚未结束的请求数（包含进行中的 SSE 长流）
-	limit    int        // 单实例并发上限，创建后只读；<= 0 表示不可接流（禁用/零配额）
-	ready    bool       // 是否接流（可来回切换）
-	draining bool       // 是否即将下线（一旦 true 不可逆）
+	limit    int        // 单实例并发上限（受 mu 保护，同代更新时可热调整）；<= 0 表示不可接流
+	ready    bool       // 是否接流（可随状态在 true/false 之间来回切换）
+	draining bool       // 是否进入排空下线态（一旦置为 true 不可逆，拒绝新流量）
 }
 
+// newEndpointRuntime 初始化一个默认就绪（ready=true）的新代实例运行态。
 func newEndpointRuntime(id string, generation uint64, limit int) *endpointRuntime {
 	return &endpointRuntime{id: id, generation: generation, limit: limit, ready: true}
 }
@@ -64,18 +65,21 @@ func (r *endpointRuntime) Inflight() int {
 	return r.inflight
 }
 
+// Drain 不可逆地关闭该实例的新请求准入，在途请求继续执行并在结束时正常归还槽位。
 func (r *endpointRuntime) Drain() {
 	r.mu.Lock()
 	r.draining = true
 	r.mu.Unlock()
 }
 
+// SetReady 切换该实例的就绪状态（可恢复）；若已调用 Drain，即使恢复 ready 也无法再接流。
 func (r *endpointRuntime) SetReady(ready bool) {
 	r.mu.Lock()
 	r.ready = ready
 	r.mu.Unlock()
 }
 
+// SetLimit 在不中断在途请求的前提下热更新单实例并发上限。
 func (r *endpointRuntime) SetLimit(limit int) {
 	r.mu.Lock()
 	r.limit = limit

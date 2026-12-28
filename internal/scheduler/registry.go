@@ -21,43 +21,47 @@ type snapshotSelector interface {
 	Models() []string
 }
 
-// routingSnapshot 是一份发布后完全不可变的路由快照。
+// routingSnapshot 是一份发布后完全不可变的路由快照，供读路径无锁访问。
 type routingSnapshot struct {
-	version  uint64
-	selector snapshotSelector
+	version  uint64                      // 单调递增的快照版本号（从 1 开始）
+	selector snapshotSelector            // 本快照绑定的不可变调度器（P2C / RoundRobin / ConsistentHash）
 	runtimes map[string]*endpointRuntime // 本快照活跃实例的运行态，仅在写锁内由下次 Update 读取比对
 }
 
 // RegistryOption 配置 Registry 的可选参数。
 type RegistryOption func(*registryOptions)
 
+// registryOptions 汇总 Registry 的可选构造参数。
 type registryOptions struct {
-	fallback  string
-	validator func(Endpoint) error
-	hashOpts  []ConsistentHashOption
+	fallback  string                 // 未命中模型时的可选兜底实例 ID
+	validator func(Endpoint) error   // 外部注入的实例校验回调（如 proxy.ValidateTarget）
+	hashOpts  []ConsistentHashOption // 透传给一致性哈希调度器的可选参数
 }
 
+// WithFallback 配置未知模型时的兜底实例 ID。
 func WithFallback(id string) RegistryOption {
 	return func(o *registryOptions) { o.fallback = id }
 }
 
+// WithValidator 注入实例校验函数；校验不通过时 Update 整体回滚并保留旧快照。
 func WithValidator(fn func(Endpoint) error) RegistryOption {
 	return func(o *registryOptions) { o.validator = fn }
 }
 
+// WithConsistentHashOptions 注入一致性哈希调度器的可调选项（虚拟节点数、哈希函数等）。
 func WithConsistentHashOptions(opts ...ConsistentHashOption) RegistryOption {
 	return func(o *registryOptions) { o.hashOpts = append(o.hashOpts, opts...) }
 }
 
 // Registry 管理不可变路由快照的原子发布与实例运行态的跨代生命周期。
 type Registry struct {
-	strategy Strategy
-	fallback string
-	validate func(Endpoint) error
-	hashOpts []ConsistentHashOption
+	strategy Strategy               // 快照内使用的调度策略
+	fallback string                 // 未命中模型时的兜底实例 ID
+	validate func(Endpoint) error   // 发布前校验每个实例的回调函数（可选）
+	hashOpts []ConsistentHashOption // 一致性哈希可选参数
 
-	updateMu sync.Mutex // 只串行化写操作（Update），读路径（Select/Models）完全无锁
-	current  atomic.Pointer[routingSnapshot]
+	updateMu sync.Mutex                      // 只串行化写操作（Update），读路径（Select/Models）完全无锁
+	current  atomic.Pointer[routingSnapshot] // 当前对外生效的不可变路由快照指针
 }
 
 // NewRegistry 创建路由注册表并用初始实例列表发布第 1 版快照。
@@ -84,7 +88,6 @@ func NewRegistry(strategy Strategy, initial []Endpoint, opts ...RegistryOption) 
 
 // Select 无锁读取当前快照并委托给对应策略选址占槽。
 func (r *Registry) Select(req SelectRequest) (Lease, error) {
-	// 用 r.current.Load() 拿到当前快照；若为 nil 返 ErrModelNotFound，否则调 snap.selector.Select(req)
 	snapshot := r.current.Load()
 	if snapshot == nil {
 		return Lease{}, ErrModelNotFound
@@ -115,14 +118,9 @@ func (r *Registry) Update(endpoints []Endpoint) error {
 	r.updateMu.Lock()
 	defer r.updateMu.Unlock()
 
-	// === 阶段一：全量校验（零副作用，任一失败立刻返回，旧快照纹丝不动） ===
+	// 阶段一：全量校验（零副作用，任一失败立刻返回，旧快照与旧运行态纹丝不动）。
 	seen := make(map[string]struct{}, len(endpoints))
 	for _, ep := range endpoints {
-		// 校验 4 件事：
-		// 1) ep.ID 不能为空；
-		// 2) ep.ID 不能重复（用 seen 判断）；
-		// 3) ep.Status 必须是 "", StatusReady, StatusNotReady, StatusDraining 之一；
-		// 4) 如果 r.validate != nil，调用 r.validate(ep) 且不能报错。
 		if len(ep.ID) == 0 {
 			return errors.New("endpoint ID is empty")
 		}
@@ -140,7 +138,7 @@ func (r *Registry) Update(endpoints []Endpoint) error {
 		seen[ep.ID] = struct{}{}
 	}
 
-	// === 阶段二：后台构建新快照（Copy-on-Write） ===
+	// 阶段二：后台构建全新不可变快照（Copy-on-Write），不直接修改仍在服务的旧运行态。
 	prev := r.current.Load()
 	var prevRuntimes map[string]*endpointRuntime
 	var nextVersion uint64 = 1
@@ -154,9 +152,9 @@ func (r *Registry) Update(endpoints []Endpoint) error {
 	byID := make(map[string]member, len(endpoints))
 
 	type reusedUpdate struct {
-		rt     *endpointRuntime
-		limit  int
-		status EndpointStatus
+		rt     *endpointRuntime // 复用的旧代运行态指针
+		limit  int              // 本次更新后的新并发上限
+		status EndpointStatus   // 本次更新后的新就绪/排空状态
 	}
 	var reused []reusedUpdate
 	var toDrain []*endpointRuntime
@@ -168,23 +166,19 @@ func (r *Registry) Update(endpoints []Endpoint) error {
 		}
 
 		var rt *endpointRuntime
-		// 判断 prevRuntimes[ep.ID] 是否存在：
-		// - 存在且 oldRT.generation == ep.Generation：复用 oldRT，并把 {oldRT, limit, ep.Status} 追加到 reused（先别直接改，等阶段三统一生效）；
-		// - 否则：newEndpointRuntime(ep.ID, ep.Generation, limit)，调用 applyStatus(rt, ep.Status)；若存在旧代 oldRT，把它追加到 toDrain。
 		if oldRT, exist := prevRuntimes[ep.ID]; exist && oldRT.generation == ep.Generation {
+			// 同 ID 且同代：复用旧运行态保留在途 inflight，新配置推迟到阶段三统一生效。
 			rt = oldRT
-
 			reused = append(reused, reusedUpdate{
 				rt:     oldRT,
 				limit:  limit,
 				status: ep.Status,
 			})
 		} else {
-			// 全新实例，或者同 ID 换代了 → 一律新建一个新代 rt
+			// 全新实例或同 ID 换代：分配新运行态隔离计数；若存在旧代则记录到待排空名单。
 			rt = newEndpointRuntime(ep.ID, ep.Generation, limit)
-			applyStatus(rt, ep.Status) // 新 rt 还没挂上墙，没有任何请求能看到它，现在就能直接设状态
+			applyStatus(rt, ep.Status)
 			if exist {
-				// exist 为 true 说明原来有旧代，只是 generation 变了 → 把旧代放进 toDrain
 				toDrain = append(toDrain, oldRT)
 			}
 		}
@@ -198,7 +192,7 @@ func (r *Registry) Update(endpoints []Endpoint) error {
 		}
 	}
 
-	// 找出在旧快照中存在、但新列表已移除的实例，加入 toDrain
+	// 找出旧快照存在、但本次已下线移除的实例，统一加入待排空名单。
 	for id, oldRT := range prevRuntimes {
 		if _, stillPresent := nextRuntimes[id]; !stillPresent {
 			toDrain = append(toDrain, oldRT)
@@ -218,10 +212,8 @@ func (r *Registry) Update(endpoints []Endpoint) error {
 		runtimes: nextRuntimes,
 	}
 
-	// === 阶段三：刷复用状态 → 先 Drain 所有旧代/下线实例 → 原子换牌 ===
-	// 1) 遍历 reused，调用 u.rt.SetLimit(u.limit) 和 applyStatus(u.rt, u.status)
-	// 2) 遍历 toDrain，调用 rt.Drain()
-	// 3) 调用 r.current.Store(newSnap)
+	// 阶段三：统一提交副作用并原子换牌。
+	// 先对旧代与下线实例调用 Drain，再 Store 新快照，防止换牌前 1ns 拿到旧快照的读请求再向旧实例占槽。
 	for _, value := range reused {
 		value.rt.SetLimit(value.limit)
 		applyStatus(value.rt, value.status)
@@ -230,11 +222,12 @@ func (r *Registry) Update(endpoints []Endpoint) error {
 	for _, drain := range toDrain {
 		drain.Drain()
 	}
-	r.current.Store(newSnap)
 
+	r.current.Store(newSnap)
 	return nil
 }
 
+// buildSelector 按既定策略把新快照的成员池封装为对应的不可变调度器。
 func (r *Registry) buildSelector(pools map[string][]member, fallback *member) snapshotSelector {
 	switch r.strategy {
 	case StrategyP2C:
@@ -246,6 +239,7 @@ func (r *Registry) buildSelector(pools map[string][]member, fallback *member) sn
 	}
 }
 
+// applyStatus 把声明态映射为 endpointRuntime 的就绪或不可逆排空状态。
 func applyStatus(rt *endpointRuntime, status EndpointStatus) {
 	switch status {
 	case StatusNotReady:
