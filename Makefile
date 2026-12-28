@@ -65,6 +65,7 @@ cross: ## 交叉编译 linux/amd64 与 linux/arm64
 .PHONY: docker-build
 docker-build: ## 构建 Docker 镜像
 	docker build \
+		-f build/docker/Dockerfile \
 		--build-arg VERSION=$(VERSION) \
 		--build-arg COMMIT=$(COMMIT) \
 		--build-arg BUILD_DATE=$(BUILD_DATE) \
@@ -73,3 +74,11 @@ docker-build: ## 构建 Docker 镜像
 .PHONY: docker-run
 docker-run: ## 运行 Docker 镜像（映射 8080 端口）
 	docker run --rm -p 8080:8080 -e NEXT_GATEWAY_LOG_LEVEL=info $(APP_NAME):$(VERSION)
+
+.PHONY: etcd-up
+etcd-up: ## 启动本地单节点 etcd（用于动态发现演示）
+	docker compose -f build/docker/docker-compose.etcd.yaml up -d
+
+.PHONY: etcd-down
+etcd-down: ## 停止并清理本地单节点 etcd
+	docker compose -f build/docker/docker-compose.etcd.yaml down

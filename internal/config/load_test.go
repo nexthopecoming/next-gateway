@@ -189,3 +189,49 @@ func TestDisabledDefaultProviderRejected(t *testing.T) {
 		t.Fatal("disabled default provider accepted")
 	}
 }
+
+func TestEtcdDiscoveryConfig(t *testing.T) {
+	// 1. 合法的 etcd 动态发现配置：自动补全默认 prefix/dial_timeout，并允许指定动态 default_provider
+	validPath := writeConfig(t, `
+gateway:
+  api_keys: [client-secret]
+  default_provider: ep-1
+  discovery:
+    etcd:
+      enabled: true
+      endpoints: [127.0.0.1:2379]
+      upstream_api_keys:
+        ep-1: sk-local-1
+`)
+	cfg, err := config.Load(validPath, nil)
+	if err != nil {
+		t.Fatalf("合法 etcd 配置校验失败: %v", err)
+	}
+	if cfg.Gateway.Discovery.Etcd.Prefix != "/next-gateway/v1/endpoints/" {
+		t.Fatalf("默认 prefix 不符: %q", cfg.Gateway.Discovery.Etcd.Prefix)
+	}
+	if cfg.Gateway.Discovery.Etcd.DialTimeout != 5*time.Second {
+		t.Fatalf("默认 dial_timeout 不符: %v", cfg.Gateway.Discovery.Etcd.DialTimeout)
+	}
+	if cfg.Gateway.Discovery.Etcd.UpstreamAPIKeys["ep-1"] != "sk-local-1" {
+		t.Fatalf("upstream_api_keys 未加载: %+v", cfg.Gateway.Discovery.Etcd.UpstreamAPIKeys)
+	}
+
+	// 2. 开启 etcd 但缺少 endpoints 与 api_keys 时必须拒绝
+	invalidPath := writeConfig(t, `
+gateway:
+  discovery:
+    etcd:
+      enabled: true
+      dial_timeout: 0s
+`)
+	_, err = config.Load(invalidPath, nil)
+	if err == nil {
+		t.Fatal("非法 etcd 配置不应通过校验")
+	}
+	for _, want := range []string{"endpoints", "dial_timeout", "api_keys"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("校验错误应包含 %q，实际: %v", want, err)
+		}
+	}
+}

@@ -9,7 +9,7 @@ import (
 
 func TestTryAcquireBounds(t *testing.T) {
 	for _, limit := range []int{0, -1} {
-		r := &endpointRuntime{limit: limit}
+		r := &endpointRuntime{limit: limit, ready: true}
 		done, ok := r.TryAcquire()
 		if ok || done != nil {
 			t.Fatalf("limit=%d: excepted reject, got ok=%v done=%v", limit, ok, done == nil)
@@ -19,7 +19,7 @@ func TestTryAcquireBounds(t *testing.T) {
 		}
 	}
 
-	r := &endpointRuntime{limit: 1}
+	r := &endpointRuntime{limit: 1, ready: true}
 
 	done1, ok := r.TryAcquire()
 	if ok == false || done1 == nil {
@@ -53,7 +53,7 @@ func TestTryAcquireBounds(t *testing.T) {
 }
 
 func TestTryAcquireIdempotentRelease(t *testing.T) {
-	r := &endpointRuntime{limit: 2}
+	r := &endpointRuntime{limit: 2, ready: true}
 
 	done, ok := r.TryAcquire()
 	if !ok || done == nil {
@@ -98,7 +98,7 @@ func TestTryAcquireIdempotentRelease(t *testing.T) {
 
 func TestTryAcquireConcurrentLimit(t *testing.T) {
 	const limit = 5
-	r := &endpointRuntime{limit: limit}
+	r := &endpointRuntime{limit: limit, ready: true}
 
 	var active atomic.Int64
 	var acquired atomic.Int64
@@ -139,12 +139,12 @@ func TestTryAcquireConcurrentLimit(t *testing.T) {
 }
 
 func TestUtilization(t *testing.T) {
-	r := &endpointRuntime{limit: 0}
+	r := &endpointRuntime{limit: 0, ready: true}
 	if r.utilization() != 1 {
 		t.Fatalf("endpointRuntime limit 0 utilization error, want 1, got = %f", r.utilization())
 	}
 
-	r = &endpointRuntime{limit: 4}
+	r = &endpointRuntime{limit: 4, ready: true}
 	if r.utilization() != 0 {
 		t.Fatalf("endpointRuntime limit 4 utilization error, want 0, got = %f", r.utilization())
 	}
@@ -183,5 +183,47 @@ func TestUtilization(t *testing.T) {
 
 	if r.utilization() != 0 {
 		t.Fatalf("endpointRuntime limit 4 utilization error, want 0, got = %f", r.utilization())
+	}
+}
+
+func TestTryAcquireDrainStopsNewAdmissions(t *testing.T) {
+	r := &endpointRuntime{limit: 2, ready: true}
+	d1, ok := r.TryAcquire()
+	if !ok {
+		t.Fatalf("first acquire failed, want success")
+	}
+	r.Drain()
+	_, ok = r.TryAcquire()
+	if ok {
+		t.Fatalf("drain acquire success, want failed")
+	}
+	if r.utilization() != 1 {
+		t.Fatalf("utilization want 1, got %f", r.utilization())
+	}
+	d1()
+	if r.Inflight() != 0 {
+		t.Fatalf("inflight want 0, got %d", r.Inflight())
+	}
+}
+
+func TestTryAcquireReadyToggle(t *testing.T) {
+	r := &endpointRuntime{limit: 2, ready: true}
+	r.SetReady(false)
+	d1, ok := r.TryAcquire()
+	if ok {
+		t.Fatalf("set ready false can't acquire")
+	}
+	r.SetReady(true)
+	d1, ok = r.TryAcquire()
+	if !ok {
+		t.Fatalf("set ready true should acquire")
+	}
+	d1()
+
+	r.Drain()
+	r.SetReady(true)
+	d1, ok = r.TryAcquire()
+	if ok {
+		t.Fatalf("drain false can't acquire")
 	}
 }

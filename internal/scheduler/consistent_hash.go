@@ -10,14 +10,14 @@ import (
 const defaultVNodes = 64 // 每个物理实例的虚拟节点数，用来平滑环上分布、降低数据倾斜
 
 type ringNode struct {
-	hash     uint64           // 虚拟节点在 64 位哈希环上的刻度：hash(fmt.Sprintf("%s#%d", rt.id, vnode))
-	vnode    int              // 虚拟节点编号，用于哈希碰撞时稳定排序
-	endpoint *endpointRuntime // 指向该物理实例唯一的 runtime
+	hash   uint64 // 虚拟节点在 64 位哈希环上的刻度：hash(fmt.Sprintf("%s#%d", rt.id, vnode))
+	vnode  int    // 虚拟节点编号，用于哈希碰撞时稳定排序
+	member member // 指向该物理实例唯一的 runtime
 }
 
 type hashRing struct {
-	nodes     []ringNode         // 按 (hash, endpoint.id, vnode) 升序排列
-	endpoints []*endpointRuntime // 物理实例列表，无 SessionID 时直接回退 selectP2C
+	nodes     []ringNode // 按 (hash, endpoint.id, vnode) 升序排列
+	endpoints []member   // 物理实例列表，无 SessionID 时直接回退 selectP2C
 }
 
 // ConsistentHashOption 是构造 ConsistentHash 时使用的函数选项。
@@ -52,7 +52,7 @@ func WithHashFunc(fn func(string) uint64) ConsistentHashOption {
 // 无会话头时回退 P2C，热点实例满载时顺时针溢流至下一物理实例。
 type ConsistentHash struct {
 	pools    map[string]*hashRing // 按模型名索引的不可变哈希环集合
-	fallback *endpointRuntime     // 未命中模型时的可选兜底实例运行态（未配置为 nil）
+	fallback *member              // 未命中模型时的可选兜底实例运行态（未配置为 nil）
 	vnodes   int                  // 每个物理实例生成的虚拟节点数量
 	hashFn   func(string) uint64  // 建环与选址共用的确定性 64 位哈希函数
 }
@@ -66,16 +66,16 @@ func hash64(key string) uint64 {
 }
 
 // buildRing 为同一模型池内的所有物理实例展开虚拟节点并排序构建不可变哈希环。
-func buildRing(endpoints []*endpointRuntime, vnodes int, hashFn func(string) uint64) *hashRing {
+func buildRing(endpoints []member, vnodes int, hashFn func(string) uint64) *hashRing {
 	nodes := make([]ringNode, 0, len(endpoints)*vnodes)
 
-	for _, rt := range endpoints {
+	for _, m := range endpoints {
 		for v := range vnodes {
-			vkey := fmt.Sprintf("%s#%d", rt.id, v)
+			vkey := fmt.Sprintf("%s#%d", m.rt.id, v)
 			nodes = append(nodes, ringNode{
-				hash:     hashFn(vkey),
-				vnode:    v,
-				endpoint: rt,
+				hash:   hashFn(vkey),
+				vnode:  v,
+				member: m,
 			})
 		}
 	}
@@ -86,8 +86,8 @@ func buildRing(endpoints []*endpointRuntime, vnodes int, hashFn func(string) uin
 			return nodes[i].hash < nodes[j].hash
 		}
 
-		if nodes[i].endpoint.id != nodes[j].endpoint.id {
-			return nodes[i].endpoint.id < nodes[j].endpoint.id
+		if nodes[i].member.rt.id != nodes[j].member.rt.id {
+			return nodes[i].member.rt.id < nodes[j].member.rt.id
 		}
 
 		return nodes[i].vnode < nodes[j].vnode
@@ -98,28 +98,9 @@ func buildRing(endpoints []*endpointRuntime, vnodes int, hashFn func(string) uin
 
 // NewConsistentHash 构建一致性哈希调度器；可通过 ConsistentHashOption 覆盖默认虚拟节点数与哈希函数。
 func NewConsistentHash(endpoints []Endpoint, fallback string, opts ...ConsistentHashOption) *ConsistentHash {
-	o := consistentHashOptions{
-		vnodes: defaultVNodes,
-		hashFn: hash64,
-	}
-	for _, opt := range opts {
-		if opt != nil {
-			opt(&o)
-		}
-	}
-
 	rawPools, fallbackRT := buildPools(endpoints, fallback)
-	pools := make(map[string]*hashRing, len(rawPools))
-	for model, list := range rawPools {
-		pools[model] = buildRing(list, o.vnodes, o.hashFn)
-	}
+	return newConsistentHashFromPools(rawPools, fallbackRT, opts...)
 
-	return &ConsistentHash{
-		pools:    pools,
-		fallback: fallbackRT,
-		vnodes:   o.vnodes,
-		hashFn:   o.hashFn,
-	}
 }
 
 // Select 根据 SessionID 在哈希环上二分选址并预占并发槽；无 SessionID 时自动回退 P2C。
@@ -131,12 +112,12 @@ func (s *ConsistentHash) Select(req SelectRequest) (Lease, error) {
 			return Lease{}, ErrModelNotFound
 		}
 
-		done, ok := s.fallback.TryAcquire()
+		done, ok := s.fallback.rt.TryAcquire()
 		if !ok {
 			return Lease{}, ErrNoAvailableEndpoint
 		}
 
-		return Lease{EndpointID: s.fallback.id, Release: done}, nil
+		return s.fallback.lease(done), nil
 	}
 
 	// 没有传 SessionID 时，直接复用 selectP2C(ring.endpoints) 回退 P2C
@@ -156,9 +137,9 @@ func (s *ConsistentHash) Select(req SelectRequest) (Lease, error) {
 	}
 
 	// 3. 快路径：99% 正常场景首选物理实例直接占槽成功，避免每次 Select 都在堆上分配 tried map。
-	first := ring.nodes[idx].endpoint
+	first := ring.nodes[idx].member.rt
 	if done, ok := first.TryAcquire(); ok {
-		return Lease{EndpointID: first.id, Release: done}, nil
+		return ring.nodes[idx].member.lease(done), nil
 	}
 	if len(ring.endpoints) == 1 {
 		return Lease{}, ErrNoAvailableEndpoint
@@ -170,7 +151,7 @@ func (s *ConsistentHash) Select(req SelectRequest) (Lease, error) {
 
 	n := len(ring.nodes)
 	for offset := 1; offset < n; offset++ {
-		rt := ring.nodes[(idx+offset)%n].endpoint
+		rt := ring.nodes[(idx+offset)%n].member.rt
 		if _, seen := tried[rt]; seen {
 			continue
 		}
@@ -178,7 +159,7 @@ func (s *ConsistentHash) Select(req SelectRequest) (Lease, error) {
 
 		// 尝试对 rt 调用 TryAcquire()，成功直接返回 Lease
 		if done, ok := rt.TryAcquire(); ok {
-			return Lease{EndpointID: rt.id, Release: done}, nil
+			return ring.nodes[(idx+offset)%n].member.lease(done), nil
 		}
 
 		// 所有物理实例都试过且满载，提前结束循环
@@ -199,4 +180,28 @@ func (s *ConsistentHash) Models() []string {
 	}
 	sort.Strings(names)
 	return names
+}
+
+func newConsistentHashFromPools(rawPools map[string][]member, fallback *member, opts ...ConsistentHashOption) *ConsistentHash {
+	o := consistentHashOptions{
+		vnodes: defaultVNodes,
+		hashFn: hash64,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&o)
+		}
+	}
+
+	pools := make(map[string]*hashRing, len(rawPools))
+	for model, list := range rawPools {
+		pools[model] = buildRing(list, o.vnodes, o.hashFn)
+	}
+
+	return &ConsistentHash{
+		pools:    pools,
+		fallback: fallback,
+		vnodes:   o.vnodes,
+		hashFn:   o.hashFn,
+	}
 }

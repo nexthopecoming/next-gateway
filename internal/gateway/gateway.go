@@ -29,7 +29,7 @@ type Selector interface {
 
 // Forwarder 是 gateway 使用方定义的转发小接口，执行上游请求并返回结构化结果。
 type Forwarder interface {
-	Forward(http.ResponseWriter, *http.Request, string) proxy.Result
+	Forward(http.ResponseWriter, *http.Request, proxy.Target) proxy.Result
 }
 
 const (
@@ -225,7 +225,17 @@ func (g *Gateway) Chat(c *gin.Context) {
 	r.ContentLength = int64(len(body))
 	r.Header.Set("X-Request-ID", c.Writer.Header().Get("X-Request-ID"))
 
-	res := g.forwarder.Forward(c.Writer, r, lease.EndpointID)
+	target := proxy.Target{
+		ID:                     lease.EndpointID,
+		BaseURL:                lease.Target.BaseURL,
+		APIKey:                 lease.Target.APIKey,
+		Headers:                lease.Target.Headers,
+		Timeout:                lease.Target.Timeout,
+		StreamIdleTimeout:      lease.Target.StreamIdleTimeout,
+		DownstreamWriteTimeout: lease.Target.DownstreamWriteTimeout,
+	}
+
+	res := g.forwarder.Forward(c.Writer, r, target)
 
 	// 5. 输出结构化脱敏摘要日志（仅记元数据、TTFC 和终止态，严禁记录提示词正文、密钥和 SessionID）。
 	fields := []zap.Field{
@@ -238,6 +248,7 @@ func (g *Gateway) Chat(c *gin.Context) {
 		zap.Duration("ttfc", res.TTFC),
 		zap.Int64("bytes_sent", res.BytesSent),
 		zap.Duration("latency", time.Since(start)),
+		zap.Uint64("generation", lease.Generation),
 	}
 	if res.Outcome == proxy.OutcomeOK || res.Outcome == proxy.OutcomeClientCanceled {
 		g.log.Info("chat request completed", fields...)
