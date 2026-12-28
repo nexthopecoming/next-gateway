@@ -60,6 +60,8 @@ flowchart LR
 │   ├── response/                # 统一响应输出
 │   ├── errcode/                 # OpenAI 兼容错误码定义
 │   └── version/                 # 构建期 ldflags 版本信息
+├── api/
+│   └── openapi.yaml             # OpenAPI 3.0.3 / Swagger 接口规范
 ├── configs/                     # 多环境与 etcd 动态发现配置示例
 ├── build/
 │   ├── docker/                  # Dockerfile 与本地单节点 etcd Compose

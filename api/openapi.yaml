@@ -1,0 +1,546 @@
+openapi: 3.0.3
+info:
+  title: Next Gateway API
+  version: 0.2.0
+  description: |
+    Next Gateway 是面向大模型推理服务的 OpenAI 兼容 Go AI 网关。
+    支持两级并发准入保护、多策略负载调度（Round-Robin / P2C / 一致性哈希）、无锁快照热切换、etcd 动态发现以及自研 SSE 流式转发与三段式超时治理。
+
+    ### 通用约定
+    - 所有响应均包含 `X-Request-ID` 响应头；若客户端请求时传入了 `X-Request-ID` 则原样沿用，否则网关自动生成 UUID。
+    - `/v1/*` 业务接口均需在请求头携带 `Authorization: Bearer <api_key>`；`/healthz`、`/readyz`、`/version` 免鉴权。
+    - 转发至上游时仅保留白名单请求头，客户端的 `Cookie`、`X-Session-ID` 等头不会透传给上游，也不会写入明文日志。
+    - 所有网关自身错误响应均采用 OpenAI 兼容 JSON 结构（`{"error": {"message", "type", "param", "code"}}`）。
+servers:
+  - url: http://127.0.0.1:8080
+    description: 本地开发环境
+
+tags:
+  - name: Inference
+    description: OpenAI 兼容推理数据面接口（需 Bearer 鉴权）
+  - name: Operations
+    description: 云原生健康探针与构建版本接口（免鉴权）
+
+paths:
+  /healthz:
+    get:
+      tags: [Operations]
+      summary: 存活探针
+      description: 进程仍在运行即返回 `200 OK`，供 Kubernetes `livenessProbe` 使用。
+      operationId: getHealthz
+      responses:
+        "200":
+          description: 进程存活
+          headers:
+            X-Request-ID:
+              $ref: "#/components/headers/XRequestID"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthStatus"
+              example:
+                status: ok
+
+  /readyz:
+    get:
+      tags: [Operations]
+      summary: 就绪探针
+      description: 服务完成初始化且正在接流时返回 `200`；优雅退出排空阶段返回 `503`，供 Kubernetes `readinessProbe` 使用。
+      operationId: getReadyz
+      responses:
+        "200":
+          description: 服务就绪，可接收流量
+          headers:
+            X-Request-ID:
+              $ref: "#/components/headers/XRequestID"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthStatus"
+              example:
+                status: ready
+        "503":
+          description: 服务未就绪或正在优雅退出排空
+          headers:
+            X-Request-ID:
+              $ref: "#/components/headers/XRequestID"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthStatus"
+              example:
+                status: unavailable
+
+  /version:
+    get:
+      tags: [Operations]
+      summary: 构建版本信息
+      description: 返回通过编译期 `ldflags` 或 Go `BuildInfo` 注入的版本、Commit、构建时间与运行平台信息。
+      operationId: getVersion
+      responses:
+        "200":
+          description: 版本信息
+          headers:
+            X-Request-ID:
+              $ref: "#/components/headers/XRequestID"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/VersionInfo"
+
+  /v1/models:
+    get:
+      tags: [Inference]
+      summary: 获取可用模型列表
+      description: 无锁读取当前生效路由快照中的所有逻辑模型名，按字典序升序返回。
+      operationId: listModels
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/XRequestIDHeader"
+      responses:
+        "200":
+          description: 模型列表
+          headers:
+            X-Request-ID:
+              $ref: "#/components/headers/XRequestID"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ModelListResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /v1/chat/completions:
+    post:
+      tags: [Inference]
+      summary: 发起聊天补全（支持普通 JSON 与 SSE 流式）
+      description: |
+        OpenAI 兼容聊天补全转发接口：
+        1. 网关在读 Body 前先执行全局并发准入（满载直接返回 `503` + `Retry-After: 1`）；
+        2. 有界读取请求体（默认上限 1 MiB，超限返回 `413`），仅解码 `model` 字段用于调度，原始字节体原样透传上游以完整保留厂商私有扩展字段；
+        3. 若调度策略为 `consistent_hash` 且携带 `X-Session-ID`，按会话哈希亲和路由（空值自动回退 P2C）；
+        4. `stream: true` 时以 `text/event-stream` 逐块即时 Flush，附加 `Cache-Control: no-store` 与 `X-Accel-Buffering: no`。
+      operationId: createChatCompletion
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/XRequestIDHeader"
+        - $ref: "#/components/parameters/XSessionIDHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ChatCompletionRequest"
+            examples:
+              nonStream:
+                summary: 普通非流式请求
+                value:
+                  model: demo-model
+                  messages:
+                    - role: system
+                      content: You are a helpful assistant.
+                    - role: user
+                      content: 你好，请用一句话介绍自己。
+                  stream: false
+              stream:
+                summary: SSE 流式请求
+                value:
+                  model: demo-model
+                  messages:
+                    - role: user
+                      content: 请流式输出一首五言绝句。
+                  stream: true
+                  temperature: 0.7
+      responses:
+        "200":
+          description: 推理成功（按 `stream` 参数返回普通 JSON 或 SSE 事件流）
+          headers:
+            X-Request-ID:
+              $ref: "#/components/headers/XRequestID"
+            Cache-Control:
+              description: 固定返回 `no-store`，禁止中间代理缓存对话内容
+              schema:
+                type: string
+                example: no-store
+            X-Accel-Buffering:
+              description: 固定返回 `no`，禁止 Nginx/Ingress 缓冲 SSE 流
+              schema:
+                type: string
+                example: "no"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChatCompletionResponse"
+            text/event-stream:
+              schema:
+                type: string
+                description: "OpenAI 兼容 Server-Sent Events 流，以 `data: [DONE]` 正常完结"
+              example: |
+                data: {"id":"chatcmpl-123","object":"chat.completion.chunk","created":1735390000,"model":"demo-model","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}
+
+                data: {"id":"chatcmpl-123","object":"chat.completion.chunk","created":1735390000,"model":"demo-model","choices":[{"index":0,"delta":{"content":"你好"},"finish_reason":null}]}
+
+                data: [DONE]
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "429":
+          $ref: "#/components/responses/UpstreamRateLimited"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: 网关访问密钥（对应配置项 `gateway.api_keys`）
+
+  parameters:
+    XRequestIDHeader:
+      name: X-Request-ID
+      in: header
+      required: false
+      description: 可选链路追踪 ID；不传时由网关自动生成 UUID 并在响应头回传。
+      schema:
+        type: string
+        example: req-20261228-0001
+    XSessionIDHeader:
+      name: X-Session-ID
+      in: header
+      required: false
+      description: 可选会话标识；仅在 `consistent_hash` 策略下用于会话亲和选址，绝不记录明文、绝不透传上游。
+      schema:
+        type: string
+        example: session-user-42
+
+  headers:
+    XRequestID:
+      description: 全链路请求唯一标识
+      schema:
+        type: string
+        example: 9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d
+    RetryAfter:
+      description: 建议客户端退避重试的等待秒数
+      schema:
+        type: string
+        example: "1"
+
+  responses:
+    BadRequest:
+      description: 请求体非合法 JSON 或缺少非空 `model` 字段
+      headers:
+        X-Request-ID:
+          $ref: "#/components/headers/XRequestID"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            error:
+              message: valid JSON with a non-empty model is required
+              type: invalid_request_error
+              param: null
+              code: invalid_request
+    Unauthorized:
+      description: 缺少或非法的 Bearer 访问密钥
+      headers:
+        X-Request-ID:
+          $ref: "#/components/headers/XRequestID"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            error:
+              message: invalid authentication credentials
+              type: authentication_error
+              param: null
+              code: invalid_api_key
+    NotFound:
+      description: 请求的模型未在当前路由快照中配置且未设置兜底上游
+      headers:
+        X-Request-ID:
+          $ref: "#/components/headers/XRequestID"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            error:
+              message: model is not configured
+              type: not_found_error
+              param: null
+              code: not_found
+    PayloadTooLarge:
+      description: 请求体超过 `gateway.max_body_bytes` 上限（默认 1 MiB）
+      headers:
+        X-Request-ID:
+          $ref: "#/components/headers/XRequestID"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            error:
+              message: request body too large
+              type: invalid_request_error
+              param: null
+              code: request_too_large
+    UpstreamRateLimited:
+      description: 上游模型服务返回 429 限流（网关原样透传状态码、响应体与 `Retry-After`）
+      headers:
+        X-Request-ID:
+          $ref: "#/components/headers/XRequestID"
+        Retry-After:
+          $ref: "#/components/headers/RetryAfter"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    BadGateway:
+      description: 上游建连失败或网络传输异常
+      headers:
+        X-Request-ID:
+          $ref: "#/components/headers/XRequestID"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            error:
+              message: upstream request failed
+              type: api_error
+              param: null
+              code: upstream_error
+    ServiceUnavailable:
+      description: 网关全局并发满载，或该模型池内所有上游实例均满载/摘流/排空
+      headers:
+        X-Request-ID:
+          $ref: "#/components/headers/XRequestID"
+        Retry-After:
+          $ref: "#/components/headers/RetryAfter"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            error:
+              message: no available upstream endpoint
+              type: server_error
+              param: null
+              code: service_unavailable
+    GatewayTimeout:
+      description: 上游响应头超时或整体请求超时
+      headers:
+        X-Request-ID:
+          $ref: "#/components/headers/XRequestID"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            error:
+              message: upstream request timeout
+              type: api_error
+              param: null
+              code: request_timeout
+
+  schemas:
+    HealthStatus:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          description: 探针状态值（`ok` | `ready` | `unavailable`）
+          enum: [ok, ready, unavailable]
+
+    VersionInfo:
+      type: object
+      required: [version, commit, date, go_version, os, arch]
+      properties:
+        version:
+          type: string
+          example: v0.2.0
+        commit:
+          type: string
+          example: 8a679f0
+        date:
+          type: string
+          example: "2026-12-28T15:30:00Z"
+        go_version:
+          type: string
+          example: go1.27.1
+        os:
+          type: string
+          example: darwin
+        arch:
+          type: string
+          example: arm64
+
+    ModelListResponse:
+      type: object
+      required: [object, data]
+      properties:
+        object:
+          type: string
+          enum: [list]
+          example: list
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/ModelCard"
+
+    ModelCard:
+      type: object
+      required: [id, object, created, owned_by]
+      properties:
+        id:
+          type: string
+          example: demo-model
+        object:
+          type: string
+          enum: [model]
+          example: model
+        created:
+          type: integer
+          format: int64
+          example: 0
+        owned_by:
+          type: string
+          example: next-gateway
+
+    ChatMessage:
+      type: object
+      required: [role, content]
+      properties:
+        role:
+          type: string
+          description: 消息角色
+          enum: [system, user, assistant, tool]
+          example: user
+        content:
+          type: string
+          description: 消息文本内容（亦支持 OpenAI 多模态数组，网关原样透传）
+          example: 你好
+
+    ChatCompletionRequest:
+      type: object
+      required: [model]
+      additionalProperties: true
+      description: 网关仅要求非空 `model` 用于路由，其余标准与厂商私有扩展字段均原样透传上游。
+      properties:
+        model:
+          type: string
+          minLength: 1
+          description: 期望调用的逻辑模型名
+          example: demo-model
+        messages:
+          type: array
+          items:
+            $ref: "#/components/schemas/ChatMessage"
+        stream:
+          type: boolean
+          default: false
+          description: 是否启用 SSE 流式响应
+        temperature:
+          type: number
+          format: float
+          minimum: 0
+          maximum: 2
+          example: 0.7
+        max_tokens:
+          type: integer
+          minimum: 1
+          example: 1024
+
+    ChatCompletionResponse:
+      type: object
+      additionalProperties: true
+      description: 上游返回的 OpenAI 兼容非流式补全响应（网关原样透传）
+      properties:
+        id:
+          type: string
+          example: chatcmpl-123
+        object:
+          type: string
+          example: chat.completion
+        created:
+          type: integer
+          format: int64
+          example: 1735390000
+        model:
+          type: string
+          example: demo-model
+        choices:
+          type: array
+          items:
+            type: object
+            properties:
+              index:
+                type: integer
+                example: 0
+              message:
+                $ref: "#/components/schemas/ChatMessage"
+              finish_reason:
+                type: string
+                nullable: true
+                example: stop
+        usage:
+          type: object
+          properties:
+            prompt_tokens:
+              type: integer
+              example: 12
+            completion_tokens:
+              type: integer
+              example: 24
+            total_tokens:
+              type: integer
+              example: 36
+
+    ErrorResponse:
+      type: object
+      required: [error]
+      properties:
+        error:
+          $ref: "#/components/schemas/ErrorDetail"
+
+    ErrorDetail:
+      type: object
+      required: [message, type, code]
+      properties:
+        message:
+          type: string
+          description: 面向调用方的可读错误说明
+        type:
+          type: string
+          description: OpenAI 风格错误大类
+          enum:
+            - invalid_request_error
+            - authentication_error
+            - permission_error
+            - not_found_error
+            - rate_limit_error
+            - server_error
+            - api_error
+        param:
+          type: string
+          nullable: true
+          description: 触发错误的请求参数名（无特定参数时为 null）
+        code:
+          type: string
+          description: 稳定机器可读错误码
+          example: service_unavailable
