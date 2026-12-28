@@ -139,7 +139,7 @@ func TestWatcherSyncOnceDecodesAndInjectsAPIKey(t *testing.T) {
 
 	w, err := NewWatcher(
 		store,
-		"/ep/",
+		"/ep", // 故意不带末尾斜杠，顺带验证会自动规范化为 "/ep/"
 		reg.Update,
 		WithDefaultTimeout(45*time.Second),
 		WithStreamIdleTimeout(20*time.Second),
@@ -148,6 +148,9 @@ func TestWatcherSyncOnceDecodesAndInjectsAPIKey(t *testing.T) {
 	)
 	if err != nil {
 		t.Fatalf("new watcher: %v", err)
+	}
+	if w.prefix != "/ep/" {
+		t.Fatalf("prefix not normalized: got %q, want %q", w.prefix, "/ep/")
 	}
 
 	if err := w.SyncOnce(context.Background()); err != nil {

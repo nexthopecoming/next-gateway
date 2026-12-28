@@ -1,5 +1,5 @@
 # etcd 动态服务发现本地演示配置：
-# 配合 docker-compose.etcd.yaml 使用，上游实例通过 etcdctl 实时注册、摘流、换代与下线。
+# 配合 build/docker/docker-compose.etcd.yaml 使用，上游实例通过 etcdctl 实时注册、摘流、换代与下线。
 app:
   name: next-gateway
   env: dev

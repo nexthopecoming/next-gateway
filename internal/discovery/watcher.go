@@ -137,9 +137,13 @@ type Watcher struct {
 
 // NewWatcher 创建动态发现 Watcher（onUpdate 通常直接传入 registry.Update）。
 func NewWatcher(store KVStore, prefix string, onUpdate func([]scheduler.Endpoint) error, opts ...Option) (*Watcher, error) {
-	if store == nil || strings.TrimSpace(prefix) == "" || onUpdate == nil {
+	prefix = strings.TrimSpace(prefix)
+	if store == nil || prefix == "" || onUpdate == nil {
 		return nil, errors.New("discovery watcher requires store, prefix and onUpdate")
 	}
+
+	// 规范化末尾斜杠，防止 etcd WithPrefix 误匹配同前缀的其它命名空间（如 /endpoints-staging/）。
+	prefix = strings.TrimRight(prefix, "/") + "/"
 
 	w := &Watcher{
 		store:                  store,
